@@ -4,12 +4,17 @@ core/tool_registry.py — 工具注册表
 升级（Step 08）：在 execute 方法中集成 LoopDetector，检测重复调用
 升级（Upgrade 01）：execute 改为 async def，支持异步工具 handler
 升级（Upgrade 02）：register() 新增 description/parameters 参数，新增 get_definitions() 方法
+升级（Upgrade 12）：execute() 执行前加 JSON Schema 参数校验，校验失败返回中文错误消息
 """
 
 import asyncio  # 标准库：提供 await / gather 等异步原语
 from typing import Callable                               # Callable 类型注解，表示「可调用对象（函数）」
 from core.loop_detector import LoopDetector, LoopLevel   # 引入重复调用检测器和级别枚举
 from types_ import ToolDefinition, ToolParameters, ToolParam  # Upgrade02：工具定义数据结构
+
+# Upgrade 12 新增：JSON Schema 参数校验
+import jsonschema
+from jsonschema.exceptions import ValidationError as JSONSchemaValidationError
 
 
 class ToolRegistry:
@@ -37,6 +42,9 @@ class ToolRegistry:
         # 重复调用检测器实例，随 ToolRegistry 存活
         # Agent 在每轮新对话开始时通过 reset_loop_detector() 清空其状态
         self._loop_detector = LoopDetector()
+
+        # Upgrade10 新增：记录最近的检测结果中是否需要 compaction
+        self._needs_compaction = False
 
     def register(
         self,
@@ -121,6 +129,10 @@ class ToolRegistry:
         # 把本次调用信息交给检测器，得到检测结论（OK / WARNING / CRITICAL / BREAKER）
         detection = self._loop_detector.check(name, args)
 
+        # Upgrade10：记录是否需要触发 compaction
+        if detection.should_compact:
+            self._needs_compaction = True
+
         # 全局熔断：总调用次数过多，直接返回熔断消息，不执行任何工具
         # LLM 读到熔断消息后会停止调用工具，告知用户
         if detection.level == LoopLevel.BREAKER:
@@ -129,6 +141,46 @@ class ToolRegistry:
         # ── 工具存在性检查：防止 LLM 调用一个不存在的工具名 ────────────────
         if name not in self._tools:
             return f"错误：未知工具 '{name}'，已注册的工具：{list(self._tools.keys())}"
+
+        # ── Upgrade 12 新增：参数校验 ─────────────────────────────────────────────
+        # 从已存储的 _param_defs 动态构建 JSON Schema，然后用 jsonschema 校验
+        params = self._param_defs.get(name, [])
+        if params:
+            # 把 ToolParam 列表转为标准 JSON Schema
+            type_mapping = {
+                "str": "string", "string": "string",
+                "int": "integer", "integer": "integer",
+                "float": "number", "number": "number",
+                "bool": "boolean", "boolean": "boolean",
+            }
+            properties = {}
+            required = []
+            for p in params:
+                properties[p.name] = {
+                    "type": type_mapping.get(p.type, "string"),
+                    "description": p.description,
+                }
+                if getattr(p, "required", True):
+                    required.append(p.name)
+
+            schema = {
+                "type": "object",
+                "properties": properties,
+                "required": required,
+            }
+
+            try:
+                jsonschema.validate(instance=args, schema=schema)
+            except JSONSchemaValidationError as e:
+                # 把 jsonschema 的技术性错误转成对 LLM 友好的中文消息
+                field_path = " → ".join(str(p) for p in e.absolute_path) if e.absolute_path else "（根节点）"
+                return (
+                    f"工具 '{name}' 参数校验失败：\n"
+                    f"  字段路径：{field_path}\n"
+                    f"  错误原因：{e.message}\n"
+                    f"\n请参考工具的参数说明，修正后重新调用。"
+                )
+        # ── 参数校验结束 ───────────────────────────────────────────────────────────
 
         # ── 取出 handler 和对应的 base_dir，准备执行 ────────────────────────
         handler = self._tools[name]                    # handler 是之前 register() 时存入的函数
@@ -166,3 +218,9 @@ class ToolRegistry:
         保证每轮对话的调用计数从零开始，不被上轮历史干扰。
         """
         self._loop_detector.reset()  # 委托给 LoopDetector 的 reset() 方法
+        self._needs_compaction = False  # Upgrade10：重置 compaction 标记
+
+    @property
+    def needs_compaction(self) -> bool:
+        """Upgrade10 新增：返回是否需要触发 compaction（由 Agent 检查）"""
+        return self._needs_compaction

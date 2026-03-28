@@ -91,11 +91,18 @@ MIT License - 详见 [LICENSE](./LICENSE) 文件
 
 ## 分阶段实施计划
 
-### Phase 1（当前）- 教程导向
-- [ ] 清理代码（移除备份文件、测试脚本）
-- [ ] 补充文档（README、教程、注释）
-- [ ] 上传 V1.0 和 V2.0 两个 tag
-- [ ] 写清楚学习路线和版本差异
+### Phase 1（当前）- 教程导向 ✅ 已完成
+- [x] 清理代码（72 个备份文件移入 bakcode/，更新 .gitignore）
+- [x] 清除敏感信息（重建 git 历史，移除 API Key 和钉钉凭证）
+- [x] 补充文档（README、INSTALL、ARCHITECTURE、API、LICENSE）
+- [x] 上传 V1.0 和 V2.0 两个 tag 到 GitHub
+- [x] 写清楚学习路线和版本差异
+
+**GitHub 仓库信息：**
+- 地址：https://github.com/Allen091080/my_openclaw
+- 作者：Allen Haixu <wanghaixu1009@gmail.com>
+- 提交历史：V1.0 → V2.0（含完整文档）
+- Tags：V1.0（基础架构）、V2.0（工程化升级）
 
 ### Phase 2（后续）- 开源准备
 - [ ] 添加 CONTRIBUTING.md 贡献指南

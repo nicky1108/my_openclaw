@@ -256,7 +256,12 @@ class Gateway:
         在 _handle_chat_send 中通过 asyncio.create_task 后台运行，不阻塞消息循环。
         """
         session = await self.session_manager.get_or_create(session_id)  # 获取或创建 Session
+
+        # ── 记忆注入：根据用户消息内容更新 System Prompt 里的相关记忆块 ──────
+        self.session_manager.inject_relevant_memory(session, message)
+
         session.add_user_message(message)                          # 把用户消息加入对话历史
+        await self.session_manager.flush_session(session)          # 用户消息立即写盘
 
         # 广播用户消息给前端（让 Web UI 显示用户发的内容）
         await self._broadcast(session_id, {
@@ -297,13 +302,28 @@ class Gateway:
             # 执行 Agent 主循环
             # Agent.run() 接受：messages, on_assistant_message, on_tool_result
             # 注意：没有 on_tool_call 参数，工具调用事件由 on_tool_result 间接触发
+
+            # Upgrade10：compaction 回调，广播事件通知前端
+            async def on_compaction(compacted_messages):
+                session.messages = compacted_messages
+                await self.session_manager.flush_session(session)
+                # 广播 compaction 事件
+                compaction_event = EventFrame(
+                    event_type="compaction",
+                    data={"status": "completed", "message": "对话历史已自动压缩"},
+                    session_id=session_id
+                )
+                await self._broadcast(session_id, compaction_event.to_dict())
+
             reply = await self._agent.run(
                 messages=session.get_messages(),
                 on_assistant_message=lambda msg: None,   # assistant 消息已由 Agent 内部处理
                 on_tool_result=lambda msg: None,         # 工具结果已由 Agent 内部处理
+                on_compaction=on_compaction,             # Upgrade10：compaction 回调
             )
 
             session.add_assistant_message(reply)   # 把 Agent 回复加入对话历史
+            await self.session_manager.flush_session(session)  # Agent 回复立即写盘
 
             # 推送最终回复
             reply_event = EventFrame(
@@ -511,10 +531,27 @@ class Gateway:
                     )
                 await self.session_manager.flush_session(session)   # Upgrade03 新增：工具结果写盘
 
+            async def on_compaction(compacted_messages):
+                """
+                Upgrade10 新增：对话历史被压缩时的回调。
+                更新 Session 的 messages，广播事件通知前端，并持久化。
+                """
+                # 广播 compaction 事件通知前端
+                await self._broadcast(session_id, {
+                    "type": "compaction",
+                    "status": "completed",
+                    "message": "对话历史已自动压缩，继续对话不受影响",
+                    "session_id": session_id,
+                })
+                # 更新 Session 的 messages
+                session.messages = compacted_messages
+                await self.session_manager.flush_session(session)
+
             reply = await self._agent.run(
                 messages=messages,
                 on_assistant_message=on_assistant_message,
                 on_tool_result=on_tool_result,
+                on_compaction=on_compaction,  # Upgrade10：传入 compaction 回调
             )
 
             # 向所有订阅者广播 Agent 的最终回复
@@ -809,10 +846,16 @@ class Gateway:
                 )
             await self.session_manager.flush_session(session)
 
+        async def on_compaction(compacted_messages):
+            """Upgrade10 新增：对话历史被压缩时的回调。"""
+            session.messages = compacted_messages
+            await self.session_manager.flush_session(session)
+
         reply = await self._agent.run(
             messages=messages,
             on_assistant_message=on_assistant_message,
             on_tool_result=on_tool_result,
+            on_compaction=on_compaction,  # Upgrade10：传入 compaction 回调
         )
 
         return reply                               # 返回 Agent 的文本回复

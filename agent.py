@@ -26,6 +26,7 @@ from core.tool_registry import ToolRegistry  # 工具注册表，执行工具并
 from core.llm_client import LLMClient        # LLM 客户端，向大模型发请求（Upgrade02 升级为 async）
 from core.tool_parser import ToolParser      # 工具调用解析器（Upgrade02 升级为解析 tool_calls dict）
 from core.prompt_builder import PromptBuilder  # Upgrade02 新增：构建 tools 参数
+from core.compactor import compact_messages, needs_compaction  # Upgrade10 新增：对话历史压缩
 
 # 最大执行轮数：一次用户消息最多触发 LLM 调用 10 轮
 # 防止 LLM 一直输出工具调用但永不给出最终回复（行为异常）
@@ -125,6 +126,7 @@ class Agent:
         messages: list[dict],
         on_assistant_message=None,
         on_tool_result=None,
+        on_compaction=None,  # Upgrade10 新增：compaction 回调
     ) -> str:
         """
         异步处理单轮对话，返回 Agent 的最终文字回复。
@@ -148,6 +150,8 @@ class Agent:
             on_tool_result:       可选回调，签名 fn(content)
                                   每当工具执行完毕时调用（把结果追加到 Session）
                                   Upgrade02：传入 dict（含 tool_call_id 字段）
+            on_compaction:        Upgrade10 新增：可选回调，签名 fn(messages)
+                                  当对话历史被压缩时调用，传入压缩后的 messages 列表
 
         返回：
             Agent 的最终文字回复（不含工具调用的那条 assistant 消息内容）
@@ -257,6 +261,26 @@ class Agent:
                 # 通过回调通知 Session：产生了工具执行结果
                 # Upgrade03：改为 await self._invoke_callback，支持 async 回调
                 await self._invoke_callback(on_tool_result, tool_msg)
+
+            # ── Upgrade10 新增：Loop CRITICAL 联动 compaction ──────────────────────
+            # 检查工具执行后是否触发 compaction（由 LoopDetector 在 CRITICAL/BREAKER 时设置）
+            if self.registry.needs_compaction:
+                import logging
+                logging.getLogger(__name__).warning(
+                    "Loop CRITICAL 触发 Compaction"
+                )
+                compacted_messages, did_compact = await compact_messages(
+                    current_messages,
+                    self.llm_client,
+                    reason="loop_critical"
+                )
+                if did_compact:
+                    current_messages = compacted_messages
+                    # 通知外部（Session/Gateway）更新 messages
+                    await self._invoke_callback(on_compaction, compacted_messages)
+                    logging.getLogger(__name__).info(
+                        "对话历史已自动压缩（Loop CRITICAL 触发）"
+                    )
 
             # 本轮结束，进入下一轮（LLM 看到工具结果后继续思考）
 

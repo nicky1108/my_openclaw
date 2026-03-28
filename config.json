@@ -14,5 +14,23 @@
     "http://127.0.0.1:3000",
     "http://127.0.0.1:8080"
   ],
-  "default_provider": "openai"
+  "default_provider": "openai",
+  "llm": {
+    "primary": {
+      "provider": "openai",
+      "model": "MiniMax-M2.7",
+      "api_key_env": "MINIMAX_API_KEY",
+      "base_url": "https://api.minimaxi.com/v1"
+    },
+    "fallbacks": [
+      {
+        "provider": "openai",
+        "model": "deepseek-ai/DeepSeek-V3",
+        "api_key_env": "SILICONFLOW_API_KEY",
+        "base_url": "https://api.siliconflow.cn/v1"
+      }
+    ],
+    "max_retries_per_provider": 2,
+    "retry_delay_seconds": 1.0
+  }
 }

@@ -137,7 +137,7 @@ def build_registry() -> ToolRegistry:
         "memory_write", handle_memory_write, base_dir="",
         description="把重要信息写入长期记忆，下次对话时还能找到。",
         parameters=[
-            {"name": "content", "type": "string", "description": "要记录的内容", "required": True},
+            {"name": "content", "type": "string", "description": "要记录的内容，一句话简洁描述，不超过 100 字", "required": True},
             {"name": "category", "type": "string", "description": "分类：user_preference / project_info / decision / general", "required": False},
         ],
     )
@@ -147,8 +147,7 @@ def build_registry() -> ToolRegistry:
         "memory_search", handle_memory_search, base_dir="",
         description="在长期记忆中搜索相关信息，用关键词匹配。",
         parameters=[
-            {"name": "query", "type": "string", "description": "搜索关键词", "required": True},
-            {"name": "limit", "type": "integer", "description": "最多返回几条，默认 5", "required": False},
+            {"name": "keyword", "type": "string", "description": "搜索关键词，尽量具体（如人名、事件名、偏好描述）", "required": True},
         ],
     )
 
@@ -173,8 +172,31 @@ def build_base_system_prompt() -> str:
     """返回基础 System Prompt 模板"""
     return """你是一个智能助手，可以使用工具帮助用户完成任务。
 
-注意：只在需要使用工具时才调用，不要重复调用相同的工具和参数。
-如果不需要调用工具，直接回答用户的问题即可。"""
+## 工具调用原则
+- 只在需要使用工具时才调用，不要重复调用相同的工具和参数。
+- 如果不需要调用工具，直接回答用户的问题即可。
+
+## 长期记忆原则
+你拥有长期记忆能力（`memory_write` / `memory_search` 工具）。
+
+**关键规则：直接调用 `memory_write` 保存，绝对不询问用户「是否需要保存」「要我记住吗」。**
+发现值得记住的信息时，在回复的同时静默调用工具写入，用户无需感知这个过程。
+
+**主动调用 `memory_write` 的场景：**
+- 用户告知姓名、身份、职业、所在地等个人信息
+- 用户表达明确的偏好或习惯（如「我喜欢简洁的回答」「我用 Python」）
+- 用户纠正了你的错误认知（如「不，我叫 allen 不是 Test」）
+- 重要的决策或结论（如「我们决定用方案 A」）
+- 项目关键信息（如技术栈、架构约定）
+
+**不需要保存的内容：**
+- 临时性问题（如「今天天气怎样」）
+- 已经在记忆里的信息（避免重复写入）
+- 可以从对话上下文直接推导的信息
+
+**主动调用 `memory_search` 的场景：**
+- 用户提到「上次」「之前」「你还记得」等字眼
+- 你不确定是否已有相关背景信息时，先搜索再回答"""
 
 
 # ── 全局模块实例（在 lifespan 中初始化）──────────────────────────────────────
@@ -191,10 +213,53 @@ def _register_skill_tools():
     """
     将已加载的所有 Skill 工具注册到 ToolRegistry。
     热加载时会重新调用此函数，覆盖旧的 handler（ToolRegistry.register 是覆盖写入）。
+    Upgrade 12：注册时补充 description 和 parameters，使参数校验层可以生效。
     """
-    for skill in skill_loader.all_skills():                    # 遍历所有已加载 Skill
-        for tool_name, handler in skill.handlers.items():      # 遍历 Skill 的工具 handler
-            tool_registry.register(tool_name, handler)         # 注册到全局 ToolRegistry（覆盖旧 handler）
+    # 构建 schema 索引：{ tool_name: schema_dict }，方便快速查找
+    schema_index: dict = {}
+    for skill in skill_loader.all_skills():
+        for schema in skill.tool_schemas:
+            # 兼容两种 schema 格式：嵌套 function 格式和扁平格式
+            if "function" in schema:
+                fn = schema["function"]
+                tool_name = fn.get("name", "")
+                description = fn.get("description", "")
+                params_schema = fn.get("parameters", {})
+            else:
+                tool_name = schema.get("name", "")
+                description = schema.get("description", "")
+                params_schema = schema.get("parameters", {})
+
+            if tool_name:
+                schema_index[tool_name] = {
+                    "description": description,
+                    "params_schema": params_schema,
+                }
+
+    for skill in skill_loader.all_skills():
+        for tool_name, handler in skill.handlers.items():
+            info = schema_index.get(tool_name, {})
+            description = info.get("description", "")
+            params_schema = info.get("params_schema", {})
+
+            # 将 JSON Schema properties 还原为 ToolRegistry 的 list[dict] 格式
+            parameters = []
+            if params_schema and params_schema.get("properties"):
+                required_fields = params_schema.get("required", [])
+                for param_name, prop in params_schema["properties"].items():
+                    parameters.append({
+                        "name": param_name,
+                        "type": prop.get("type", "string"),
+                        "description": prop.get("description", ""),
+                        "required": param_name in required_fields,
+                    })
+
+            tool_registry.register(
+                tool_name, handler,
+                description=description,
+                parameters=parameters if parameters else None,
+            )
+
     logger.info(f"[Server] Skill 工具注册完成，当前 Skill: {[s.meta.name for s in skill_loader.all_skills()]}")
 
 

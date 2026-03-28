@@ -39,3 +39,6 @@ keyring>=24.0.0
 
 # Upgrade 07 新增：文件系统监听（Skill 热加载，跨平台 FSEvents/inotify/ReadDirectoryChanges）
 watchdog>=4.0.0
+
+# Upgrade 12 新增：工具参数 JSON Schema 校验
+jsonschema>=4.0.0

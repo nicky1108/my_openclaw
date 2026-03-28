@@ -47,7 +47,7 @@ class LoopDetectionResult:
     message: str               # 警告/熔断文本，会被混入工具结果中让 LLM 读到
     fingerprint: str = ""      # 触发检测的调用指纹（仅在非 OK 时有意义，便于调试）
     count: int = 0             # 该指纹或总调用的出现次数
-    should_stop: bool = False  # Upgrade06：是否应触发 compaction（检测到严重循环时）
+    should_compact: bool = False  # Upgrade10：是否应触发 compaction（检测到严重循环时）
 
 
 @dataclass
@@ -117,7 +117,7 @@ class LoopDetector:
                 ),
                 fingerprint=fingerprint,
                 count=self.total_calls,
-                should_stop=True,  # Upgrade06：触发 compaction
+                should_compact=True,  # Upgrade10：触发 compaction
             )
 
         # ── 更新指纹计数（滑动窗口内的同一指纹出现次数）────────────────
@@ -168,7 +168,7 @@ class LoopDetector:
                 ),
                 fingerprint=fingerprint,
                 count=count,
-                should_stop=True,  # Upgrade06：触发 compaction
+                should_compact=True,  # Upgrade10：触发 compaction
             )
 
         # ── WARNING 阈值检查 ───────────────────────────────────────────
@@ -182,7 +182,7 @@ class LoopDetector:
                 ),
                 fingerprint=fingerprint,
                 count=count,
-                should_stop=False,
+                should_compact=False,
             )
 
         # ── 正常情况：未触发任何阈值 ──────────────────────────────────
@@ -191,7 +191,7 @@ class LoopDetector:
             message="",          # 正常时 message 为空，不影响工具结果
             fingerprint=fingerprint,
             count=count,
-            should_stop=False,
+            should_compact=False,
         )
 
     # ── Upgrade06 新增：交替模式检测方法 ──────────────────────────────────────
@@ -245,7 +245,7 @@ class LoopDetector:
                 ),
                 fingerprint=f"{a}→{b}→{a}→{b}",
                 count=self.PATTERN_LEN,
-                should_stop=True   # 触发 compaction（调用方检查此字段）
+                should_compact=True   # 触发 compaction（调用方检查此字段）
             )
 
         return None  # 没有交替模式，返回 None

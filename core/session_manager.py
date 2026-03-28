@@ -203,25 +203,17 @@ class SessionManager:
         """
         根据用户最新消息，把相关记忆注入到 Session 的 System Prompt（第一条 system 消息）。
 
-        调用时机（由 gateway.py 在收到用户消息后、调用 agent.run_turn 前调用）：
-            session_manager.inject_relevant_memory(session, user_text)
+        注入策略（Upgrade12 修正）：
+        1. 始终注入 user_info 类记忆（用户身份、姓名等，每轮必须在场）
+        2. 再用 user_message 做 FTS5 相关性搜索，补充话题相关的记忆
+        3. 合并去重后按 token 预算截断
+        4. 没有任何记忆时，回退到 memory_load_recent（不清空记忆块）
 
-        工作流程：
-        1. 用 user_message 做 FTS5 相关性搜索，找出最相关的 Top-5 条记忆
-        2. 计算记忆块的 token 数（用 tiktoken，Upgrade02 已安装）
-        3. 超出 MEMORY_TOKEN_BUDGET 时截断（保留最相关的，丢弃不相关的）
-        4. 替换 session.messages[0]（system 消息）里的记忆块
-
-        参数：
-            session:      要注入的 Session 实例
-            user_message: 用户刚刚发来的消息（用于相关性匹配）
-
-        为什么每轮都重新注入？
-        → 用户的话题可能从「Python 编程」切换到「旅行计划」
-        → 每轮根据最新消息重新筛选，确保注入的始终是当前话题最相关的记忆
-        → 只更新 system 消息（messages[0]），不改变对话历史（messages[1:]）
+        修正前的 Bug：
+        - FTS5 搜不到相关结果时，直接把 system prompt 还原为无记忆版本
+        - 导致用户只要发一句与记忆不相关的话，LLM 就「忘记」了用户的身份信息
         """
-        from core.memory_store import memory_search  # 局部 import，避免循环引用
+        from core.memory_store import memory_search, memory_load_recent  # 局部 import，避免循环引用
 
         try:
             import tiktoken  # Upgrade02 已安装：用于计算 token 数
@@ -230,34 +222,51 @@ class SessionManager:
             # tiktoken 未安装（极少情况）：跳过相关性注入，不影响主流程
             return
 
-        # 用用户消息做相关性搜索（FTS5 优先，fallback 到字符串包含）
+        # ── 第一层：始终注入 user_info 类记忆（用户身份信息每轮必须存在）──────
+        # 直接加载最近记忆，筛出 user_info 分类
+        always_on = [
+            item for item in memory_load_recent(limit=MEMORY_INJECT_LIMIT)
+            if item.get("category") in ("user_info", "user_preference")
+        ]
+
+        # ── 第二层：相关性搜索，补充当前话题相关的记忆 ──────────────────────
         relevant = memory_search(user_message, top_k=5)
 
-        if not relevant:
-            # 没有相关记忆：把 system 消息恢复为基础 System Prompt（去掉记忆块）
-            session.messages[0] = {
-                "role": "system",
-                "content": self._base_system_prompt
-            }
-            return
+        # 合并：always_on 在前（优先保留），relevant 去掉已在 always_on 里的重复条目
+        always_on_contents = {item["content"] for item in always_on}
+        combined = always_on + [
+            item for item in relevant
+            if item["content"] not in always_on_contents
+        ]
 
-        # 按 token 预算过滤：超出预算时截断，保留最相关的（列表前面的相关性更高）
+        # ── 无任何记忆：回退到最近记忆（而不是清空记忆块）──────────────────
+        if not combined:
+            recent = memory_load_recent(limit=MEMORY_INJECT_LIMIT)
+            if not recent:
+                # 真的没有任何记忆，才使用裸基础 Prompt
+                session.messages[0] = {
+                    "role": "system",
+                    "content": self._base_system_prompt
+                }
+                return
+            combined = recent
+
+        # ── 按 token 预算过滤：超出预算时截断，always_on 在前所以优先保留 ──
         memory_lines = []
         total_tokens = 0
-        for item in relevant:
+        for item in combined:
             line = f"- [{item['category']}] {item['content']}"
-            line_tokens = len(enc.encode(line))  # 计算这一行的 token 数
+            line_tokens = len(enc.encode(line))
             if total_tokens + line_tokens > MEMORY_TOKEN_BUDGET:
-                break  # 超出预算，停止添加
+                break
             memory_lines.append(line)
             total_tokens += line_tokens
 
         if not memory_lines:
-            # 第一条记忆就超出预算（极端情况）：使用基础 Prompt，不注入记忆
             session.messages[0] = {"role": "system", "content": self._base_system_prompt}
             return
 
-        # 构建含相关记忆的完整 System Prompt
+        # 构建含记忆的完整 System Prompt，替换 session 第一条 system 消息
         memory_block = "\n".join(memory_lines)
         new_system_content = (
             f"{self._base_system_prompt}\n\n"

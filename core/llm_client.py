@@ -1,89 +1,178 @@
 """
-core/llm_client.py — LLM 客户端
-职责：封装大模型 API 调用，提供普通调用和流式调用两种接口
-升级点（Upgrade02）：
-  1. 全面 async（配合 Upgrade01 的 async 链路）
-  2. 支持原生 function calling（tools 参数），不再用 XML 格式
-  3. 支持 streaming（逐 token 流式输出）
-  4. 指数退避重试（最多 3 次），应对网络抖动
-  5. token 计数（为 Upgrade04 的记忆 flush 做准备）
+core/llm_client.py — LLM 客户端：支持多模型 Fallback
+Upgrade 11：
+  1. 从 config.json 的 llm 字段读取模型链配置（主模型 + 备用列表）
+  2. 主模型失败时，自动按顺序切换备用模型，用户无感知
+  3. 每个 provider 支持独立重试 + 指数退避
+  4. 保留原有接口：chat() 返回 dict，stream_chat() 逐块 yield dict
+     （保证 agent.py / memory_store.py / compactor.py 零改动）
+
+原有功能保留：
+  - async chat()：支持 tools 参数（原生 function calling），返回 assistant dict
+  - async stream_chat()：流式输出，yield text_delta / tool_call / done 事件
+  - token 计数（total_prompt_tokens / total_completion_tokens）
 """
 
-import asyncio   # 标准库：async/await 支持，用于重试时的异步等待
-import json      # 标准库：解析 function calling 的 arguments（JSON 字符串）
-import logging   # 标准库：记录重试等运行日志
-import os        # 标准库：读取环境变量（LLM API Key 等配置）
-from typing import AsyncIterator  # 类型注解：stream_chat 的返回类型
+import asyncio
+import json
+import logging
+import os
+from typing import AsyncIterator
 
-from openai import AsyncOpenAI    # OpenAI 官方异步客户端（同样兼容 DeepSeek 等兼容 API）
+from openai import AsyncOpenAI, RateLimitError, APIStatusError, APITimeoutError
 
-from core.key_manager import get_api_key          # Upgrade05：从密钥链/环境变量读取 API Key
-from core.config_loader import get_default_provider  # Upgrade05：从 config.json 读取默认 provider
+from core.model_config import load_llm_config, ProviderConfig, LLMChainConfig
 
-logger = logging.getLogger(__name__)   # 为本模块创建独立 logger，方便按模块过滤日志
+logger = logging.getLogger(__name__)
 
 
-# ── 重试配置 ──────────────────────────────────────────────────────────────────
-MAX_RETRIES = 3           # 最大重试次数，失败后最多再试 2 次（总共 3 次）
-RETRY_BASE_DELAY = 1.0    # 第一次重试等待 1 秒，指数退避：1s → 2s → 4s
+# ──────────────────────────────────────────────────────────────
+# 错误分类：判断是否值得切换 provider
+# ──────────────────────────────────────────────────────────────
 
+def _should_fallback(error: Exception) -> bool:
+    """
+    返回 True：换一个 provider 可能解决问题（触发 fallback）
+    返回 False：换了 provider 也一样错（不触发 fallback，直接报错）
+    """
+    if isinstance(error, RateLimitError):
+        return True   # 429 限流，换 provider
+    if isinstance(error, APITimeoutError):
+        return True   # 超时，换 provider
+    if isinstance(error, APIStatusError):
+        # 5xx 服务端错误 → 换 provider
+        # 4xx 客户端错误 → 不换（我的请求有问题）
+        return error.status_code >= 500
+    # 其他未知异常（网络错误等）→ 尝试 fallback
+    return True
+
+
+def _error_reason(error: Exception) -> str:
+    """把异常转成易读的原因字符串，用于日志"""
+    if isinstance(error, RateLimitError):
+        return "rate_limit（速率限制）"
+    if isinstance(error, APITimeoutError):
+        return "timeout（超时）"
+    if isinstance(error, APIStatusError):
+        return f"api_error_{error.status_code}"
+    return f"unknown（{type(error).__name__}）"
+
+
+# ──────────────────────────────────────────────────────────────
+# 单个 Provider 的调用封装
+# ──────────────────────────────────────────────────────────────
+
+class _ProviderClient:
+    """封装单个 provider 的 AsyncOpenAI 客户端"""
+
+    def __init__(self, cfg: ProviderConfig):
+        self.cfg = cfg
+        # 初始化 AsyncOpenAI 客户端（支持自定义 base_url，兼容 Ollama 等本地服务）
+        self._client = AsyncOpenAI(
+            api_key=cfg.get_api_key() or "placeholder",  # 本地服务不需要真实 key
+            base_url=cfg.base_url,
+        )
+
+    @property
+    def name(self) -> str:
+        return f"{self.cfg.provider}/{self.cfg.model}"
+
+    async def chat(self, messages: list[dict], tools: list[dict] | None = None) -> dict:
+        """
+        发送对话请求，返回 assistant 消息 dict。
+        格式与旧版 LLMClient.chat() 完全一致，保证上层调用方零改动。
+        """
+        kwargs: dict = {
+            "model": self.cfg.model,
+            "messages": messages,
+        }
+        if tools:
+            kwargs["tools"] = tools
+            kwargs["tool_choice"] = "auto"
+
+        response = await self._client.chat.completions.create(**kwargs)
+        msg = response.choices[0].message
+
+        result: dict = {"role": "assistant", "content": msg.content or ""}
+
+        if msg.tool_calls:
+            result["tool_calls"] = [
+                {
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {
+                        "name": tc.function.name,
+                        "arguments": tc.function.arguments,
+                    },
+                }
+                for tc in msg.tool_calls
+            ]
+
+        # 附带 usage 供外部统计 token
+        result["_usage"] = response.usage
+
+        return result
+
+    async def stream_chat(self, messages: list[dict], tools: list[dict] | None = None):
+        """流式对话，逐块 yield 原始 chunk（供上层重新组装）"""
+        kwargs: dict = {
+            "model": self.cfg.model,
+            "messages": messages,
+            "stream": True,
+        }
+        if tools:
+            kwargs["tools"] = tools
+            kwargs["tool_choice"] = "auto"
+
+        stream = await self._client.chat.completions.create(**kwargs)
+        async for chunk in stream:
+            yield chunk
+
+
+# ──────────────────────────────────────────────────────────────
+# 主类：带 Fallback 的 LLM 客户端
+# ──────────────────────────────────────────────────────────────
 
 class LLMClient:
     """
-    封装大模型 API 调用。
-    支持 OpenAI API 格式（包括 DeepSeek、Kimi、Qwen 等兼容接口）。
+    带多模型 Fallback 的 LLM 客户端。
+
+    接口与旧版完全兼容：
+      - chat(messages, tools=None) → dict（含 role/content/tool_calls）
+      - stream_chat(messages, tools=None) → AsyncIterator[dict]（text_delta/tool_call/done 事件）
+      - total_prompt_tokens / total_completion_tokens（累计 token 计数）
+      - current_model（当前活跃的模型名）
+
+    Fallback 行为：
+      - 主模型失败 max_retries_per_provider 次后，切换到下一个 provider
+      - 所有 provider 都失败时，抛出 RuntimeError（展示友好错误消息）
     """
 
-    def __init__(
-        self,
-        api_key: str = "",             # 鉴权密钥，由各 LLM 服务商提供，默认空字符串
-        base_url: str | None = None,   # LLM 服务地址，None 时使用默认地址
-        model: str = "",               # 模型名称，默认空字符串
-    ):
-        """
-        初始化 LLM 客户端。
-        Upgrade05：API Key 读取优先级改为：传入参数 > key_manager 密钥链 > 环境变量
+    def __init__(self, config_path: str = "config.json"):
+        chain_cfg: LLMChainConfig = load_llm_config(config_path)
+        self._providers: list[_ProviderClient] = [
+            _ProviderClient(cfg) for cfg in chain_cfg.all_providers()
+        ]
+        self._max_retries = chain_cfg.max_retries_per_provider
+        self._retry_delay = chain_cfg.retry_delay_seconds
+        self._current_provider_idx: int = 0
 
-        参数：
-            api_key:  API 密钥（从环境变量读取，不硬编码）
-            base_url: API 端点（OpenAI 官方 / 自定义兼容端点均可）
-            model:    模型名称（如 "gpt-4o"、"deepseek-chat" 等）
-        """
-        # Upgrade05：从 config.json 读取当前默认 provider
-        provider = get_default_provider()  # 返回 "openai" / "anthropic" / "ollama"
+        # 向前兼容：保留旧版属性（agent.py / server.py 可能直接读取）
+        primary_cfg = chain_cfg.primary
+        self.model = primary_cfg.model
+        self.base_url = primary_cfg.base_url
+        self.provider = primary_cfg.provider
 
-        # Upgrade05：如果没有传入 api_key，优先从密钥链/环境变量读取
-        if not api_key:
-            api_key = get_api_key(provider)  # key_manager：密钥链 > 环境变量 > 空字符串
+        # 累计 token 计数（供外部读取，与旧版行为一致）
+        self.total_prompt_tokens = 0
+        self.total_completion_tokens = 0
 
-        # Upgrade05 兼容：如果 key_manager 也没拿到，尝试直接读 OPENAI_API_KEY 环境变量（向前兼容）
-        if not api_key:
-            api_key = os.environ.get("OPENAI_API_KEY", "")  # 最终 fallback：直接读环境变量
-
-        # 如果没有传入 base_url，尝试从环境变量读取
-        if base_url is None:
-            base_url = os.environ.get("OPENAI_BASE_URL", None)  # 从环境变量获取 API 地址
-
-        # 如果没有传入 model，尝试从环境变量读取
-        if not model:
-            model = os.environ.get("OPENAI_MODEL", "MiniMax-Text-01")  # 默认使用 MiniMax 模型
-
-        # 保存模型名称为实例变量，chat() 方法发请求时需要用到
-        self.model = model
-
-        # 保存服务地址为实例变量，方便外部查看当前连接的是哪个 LLM 服务
-        self.base_url = base_url
-
-        # Upgrade05：记录当前 provider，方便日志/调试
-        self.provider = provider
-
-        # 创建 AsyncOpenAI 客户端实例
-        # AsyncOpenAI 使用 httpx 底层，所有 IO 操作均为 async，不阻塞事件循环
-        self.client = AsyncOpenAI(api_key=api_key, base_url=base_url)
-
-        # 累计 token 使用量，供外部（如记忆 flush 触发）读取
-        self.total_prompt_tokens = 0       # 本次会话累计输入 token 数
-        self.total_completion_tokens = 0   # 本次会话累计输出 token 数
+    @property
+    def current_model(self) -> str:
+        """返回当前活跃的模型名（provider/model 格式，用于调试和日志）"""
+        if self._providers:
+            return self._providers[self._current_provider_idx].name
+        return "unknown"
 
     async def chat(
         self,
@@ -92,84 +181,74 @@ class LLMClient:
     ) -> dict:
         """
         向 LLM 发送消息，返回完整的 assistant 消息 dict。
+        带 Fallback：主模型失败时自动切换备用模型。
 
-        参数：
-            messages: 对话历史列表，每条格式 {"role": "...", "content": "..."}
-            tools:    工具定义列表（OpenAI function calling 格式），None 表示本次不使用工具
+        返回格式（与旧版一致）：
+            {"role": "assistant", "content": "...", "tool_calls": [...]}
+            tool_calls 仅在有工具调用时出现
 
-        返回：
-            dict，格式为 {"role": "assistant", "content": "...", "tool_calls": [...]}
-            其中 tool_calls 在有工具调用时才有值
-
-        为什么要重试？
-        → 生产环境中，LLM API 偶尔会因网络抖动、限流（429）、服务端抖动（503）返回错误。
-          指数退避重试是行业标准做法：失败后等待 1s/2s/4s 再重试，避免立刻重试雪崩。
+        Fallback 策略：
+            - 每个 provider 最多重试 max_retries_per_provider 次
+            - 重试间隔：指数退避（1s → 2s）
+            - 4xx 客户端错误不触发 fallback，直接报错
         """
-        last_error = None   # 记录最后一次异常，用于重试全部失败后抛出
+        last_error: Exception | None = None
 
-        for attempt in range(MAX_RETRIES):
-            try:
-                # 构建 API 请求参数
-                kwargs = {
-                    "model": self.model,       # 指定使用的模型名称
-                    "messages": messages,       # 传入完整的对话消息列表
-                }
+        for idx, provider in enumerate(self._providers):
+            for attempt in range(1, self._max_retries + 1):
+                try:
+                    result = await provider.chat(messages, tools=tools)
 
-                # 只有传入 tools 参数时才开启 function calling
-                # 不传 tools 时走普通对话，避免不必要的 token 开销
-                if tools:
-                    kwargs["tools"] = tools          # 工具定义列表
-                    # tool_choice="auto"：让模型自己决定是否调用工具
-                    kwargs["tool_choice"] = "auto"
+                    # 统计 token 用量
+                    usage = result.pop("_usage", None)
+                    if usage:
+                        self.total_prompt_tokens += getattr(usage, "prompt_tokens", 0)
+                        self.total_completion_tokens += getattr(usage, "completion_tokens", 0)
 
-                # 发起异步 API 请求，await 期间事件循环可以处理其他连接
-                response = await self.client.chat.completions.create(**kwargs)
+                    # 记录当前活跃 provider
+                    self._current_provider_idx = idx
+                    if idx > 0 or attempt > 1:
+                        logger.info(
+                            f"LLM 调用成功 | provider: {provider.name} | "
+                            f"provider_idx: {idx} | attempt: {attempt}"
+                        )
+                    return result
 
-                # 统计 token 用量（用于 Upgrade04 的记忆 flush 触发判断）
-                if response.usage:
-                    self.total_prompt_tokens += response.usage.prompt_tokens      # 累加输入 token
-                    self.total_completion_tokens += response.usage.completion_tokens  # 累加输出 token
+                except Exception as e:
+                    last_error = e
+                    reason = _error_reason(e)
 
-                # 取出 assistant 的回复消息
-                msg = response.choices[0].message
+                    if not _should_fallback(e):
+                        # 客户端错误（4xx），不重试也不 fallback
+                        logger.error(
+                            f"LLM 客户端错误（不 fallback）| {provider.name} | {reason}: {e}"
+                        )
+                        raise
 
-                # 将 OpenAI SDK 的 Message 对象转为普通 dict，方便后续拼入 messages 列表
-                result = {"role": "assistant"}
-
-                # content 可能为 None（当 LLM 只输出 tool_calls 而无文字时）
-                result["content"] = msg.content or ""
-
-                # 处理 tool_calls（原生 function calling 的结果）
-                if msg.tool_calls:
-                    # 将 SDK 的 ToolCall 对象列表转为可序列化的 dict 列表
-                    result["tool_calls"] = [
-                        {
-                            "id": tc.id,                          # 工具调用的唯一 ID（后续 tool role 消息要引用）
-                            "type": "function",                   # 固定值，OpenAI 目前只支持 function 类型
-                            "function": {
-                                "name": tc.function.name,         # 工具名称（对应注册表里的 key）
-                                "arguments": tc.function.arguments,  # 参数 JSON 字符串（需要 json.loads 解析）
-                            },
-                        }
-                        for tc in msg.tool_calls
-                    ]
-
-                return result   # 成功，直接返回，不再重试
-
-            except Exception as e:
-                last_error = e   # 记录异常，供重试失败后抛出
-                # 如果还有重试次数，等待后继续；否则跳出循环抛出异常
-                if attempt < MAX_RETRIES - 1:
-                    # 指数退避：第 1 次失败等 1s，第 2 次等 2s，第 3 次不再重试直接抛出
-                    delay = RETRY_BASE_DELAY * (2 ** attempt)
                     logger.warning(
-                        f"LLM 请求失败（第 {attempt + 1} 次），"
-                        f"{delay:.1f}s 后重试：{e}"
+                        f"LLM 调用失败 | provider: {provider.name} | "
+                        f"attempt: {attempt}/{self._max_retries} | 原因: {reason}"
                     )
-                    await asyncio.sleep(delay)   # 异步等待，不阻塞事件循环
 
-        # 所有重试均失败，抛出最后一次异常
-        raise RuntimeError(f"LLM 请求在 {MAX_RETRIES} 次重试后仍然失败：{last_error}")
+                    if attempt < self._max_retries:
+                        wait = self._retry_delay * (2 ** (attempt - 1))  # 指数退避
+                        logger.info(f"等待 {wait:.1f}s 后重试...")
+                        await asyncio.sleep(wait)
+
+            # 当前 provider 全部重试失败，切换到下一个
+            if idx < len(self._providers) - 1:
+                next_provider = self._providers[idx + 1]
+                logger.warning(
+                    f"Provider {provider.name} 全部重试失败，"
+                    f"切换到备用模型：{next_provider.name}"
+                )
+
+        # 所有 provider 都失败
+        raise RuntimeError(
+            f"所有 LLM provider 均不可用。"
+            f"最后一次错误：{last_error}。"
+            f"尝试过的 provider：{[p.name for p in self._providers]}"
+        )
 
     async def stream_chat(
         self,
@@ -177,79 +256,85 @@ class LLMClient:
         tools: list[dict] | None = None,
     ) -> AsyncIterator[dict]:
         """
-        流式调用 LLM，逐步 yield 增量内容。
+        流式调用 LLM，带 Fallback，逐步 yield 增量内容。
 
-        yield 的格式（每次一个 dict）：
-          {"type": "text_delta",  "delta": "你好"}         <- 文字 token
-          {"type": "tool_call",   "tool_call": {...}}       <- 完整的工具调用（组装完毕后一次性 yield）
-          {"type": "done",        "full_content": "..."}    <- 流结束，附带完整文字
+        yield 的格式（与旧版一致）：
+          {"type": "text_delta",  "delta": "你好"}
+          {"type": "tool_call",   "tool_call": {...}}
+          {"type": "done",        "full_content": "..."}
 
-        为什么 tool_call 不逐 token yield？
-        -> tool_calls 的 arguments 是 JSON 字符串，流式传输时是碎片化的，
-          必须等所有碎片拼完才能 json.loads 解析成合法 JSON。
-          所以文字 delta 实时 yield，tool_call 等拼完后一次性 yield。
+        Fallback 注意：
+          只在开始 stream 时触发 fallback；stream 过程中的中断不再 fallback
+          （已经开始输出文字了，切换 provider 会造成内容重复）
         """
-        # 用于拼装流式响应的缓冲变量
-        full_content = ""                       # 拼装完整的文字内容
-        tool_calls_buffer: dict[int, dict] = {} # 按 index 拼装 tool_calls 的缓冲
+        last_error: Exception | None = None
 
-        # 构建 API 请求参数
-        kwargs = {
-            "model": self.model,       # 指定模型
-            "messages": messages,      # 完整对话历史
-            "stream": True,            # 开启流式模式：API 返回 AsyncIterator
-        }
+        for idx, provider in enumerate(self._providers):
+            for attempt in range(1, self._max_retries + 1):
+                try:
+                    # 在同一个 try 块里完整消费 stream，以便捕获 stream 初始化的异常
+                    full_content = ""
+                    tool_calls_buffer: dict[int, dict] = {}
 
-        # 如果有工具定义，传入 tools 参数开启 function calling
-        if tools:
-            kwargs["tools"] = tools          # 工具定义列表
-            kwargs["tool_choice"] = "auto"   # 让模型自己决定是否调用工具
+                    async for chunk in provider.stream_chat(messages, tools=tools):
+                        if not chunk.choices:
+                            continue
 
-        # stream=True 时，response 是一个 AsyncIterator，每次 yield 一个 chunk
-        response = await self.client.chat.completions.create(**kwargs)
+                        delta = chunk.choices[0].delta
 
-        async for chunk in response:
-            # 每个 chunk 包含一个或多个 choices，通常只有 choices[0]
-            if not chunk.choices:
-                continue   # 空 chunk（如最后的 [DONE] 信号），跳过
+                        if delta.content:
+                            full_content += delta.content
+                            yield {"type": "text_delta", "delta": delta.content}
 
-            delta = chunk.choices[0].delta   # delta 是本次增量内容
+                        if delta.tool_calls:
+                            for tc_delta in delta.tool_calls:
+                                tc_idx = tc_delta.index
+                                if tc_idx not in tool_calls_buffer:
+                                    tool_calls_buffer[tc_idx] = {
+                                        "id": "",
+                                        "type": "function",
+                                        "function": {"name": "", "arguments": ""},
+                                    }
+                                buf = tool_calls_buffer[tc_idx]
+                                if tc_delta.id:
+                                    buf["id"] += tc_delta.id
+                                if tc_delta.function and tc_delta.function.name:
+                                    buf["function"]["name"] += tc_delta.function.name
+                                if tc_delta.function and tc_delta.function.arguments:
+                                    buf["function"]["arguments"] += tc_delta.function.arguments
 
-            # ── 文字 token ─────────────────────────────────────────────────
-            if delta.content:
-                full_content += delta.content    # 拼接到完整文字缓冲
-                yield {"type": "text_delta", "delta": delta.content}   # 实时推送给调用方
+                    # Stream 正常结束，yield 已组装的 tool_calls
+                    for tc_idx in sorted(tool_calls_buffer.keys()):
+                        yield {"type": "tool_call", "tool_call": tool_calls_buffer[tc_idx]}
 
-            # ── tool_calls 增量（按 index 拼装）────────────────────────────
-            if delta.tool_calls:
-                for tc_delta in delta.tool_calls:
-                    idx = tc_delta.index   # tool_call 的序号（同一个 tool_call 的碎片共享 index）
+                    yield {"type": "done", "full_content": full_content}
 
-                    # 首次见到这个 index，初始化缓冲槽
-                    if idx not in tool_calls_buffer:
-                        tool_calls_buffer[idx] = {
-                            "id": "",
-                            "type": "function",
-                            "function": {"name": "", "arguments": ""},
-                        }
+                    # 记录当前活跃 provider
+                    self._current_provider_idx = idx
+                    if idx > 0 or attempt > 1:
+                        logger.info(
+                            f"Stream 调用成功 | provider: {provider.name} | "
+                            f"provider_idx: {idx} | attempt: {attempt}"
+                        )
+                    return  # 成功，结束
 
-                    buf = tool_calls_buffer[idx]   # 取出当前 tool_call 的缓冲
+                except Exception as e:
+                    last_error = e
+                    reason = _error_reason(e)
 
-                    # 拼接 id（通常只在第一个 chunk 里出现）
-                    if tc_delta.id:
-                        buf["id"] += tc_delta.id
+                    if not _should_fallback(e):
+                        logger.error(f"Stream 客户端错误 | {provider.name} | {reason}: {e}")
+                        raise
 
-                    # 拼接 function name（通常只在第一个 chunk 里出现）
-                    if tc_delta.function and tc_delta.function.name:
-                        buf["function"]["name"] += tc_delta.function.name
+                    logger.warning(
+                        f"Stream 失败 | provider: {provider.name} | "
+                        f"attempt: {attempt}/{self._max_retries} | 原因: {reason}"
+                    )
+                    if attempt < self._max_retries:
+                        await asyncio.sleep(self._retry_delay)
 
-                    # 拼接 arguments（可能分多个 chunk 传来，逐步拼接）
-                    if tc_delta.function and tc_delta.function.arguments:
-                        buf["function"]["arguments"] += tc_delta.function.arguments
+            if idx < len(self._providers) - 1:
+                next_p = self._providers[idx + 1]
+                logger.warning(f"Stream fallback → {next_p.name}")
 
-        # 流结束后，yield 已组装完成的 tool_calls（按 index 排序保证顺序正确）
-        for idx in sorted(tool_calls_buffer.keys()):
-            yield {"type": "tool_call", "tool_call": tool_calls_buffer[idx]}
-
-        # 最后 yield done 信号，附带完整文字内容（供调用方保存完整回复）
-        yield {"type": "done", "full_content": full_content}
+        raise RuntimeError(f"Stream 所有 provider 失败：{last_error}")
