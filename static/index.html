@@ -1,0 +1,445 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>My OpenClaw</title>
+    <style>
+        /* ─── 基础重置 ───────────────────────────────── */
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+
+        /* ─── 页面布局：垂直全屏 flex ──────────────── */
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+            background: #f5f5f5;
+            height: 100vh;
+            display: flex;
+            flex-direction: column;
+        }
+
+        /* ─── 顶部导航栏 ────────────────────────────── */
+        header {
+            background: #1a1a2e;
+            color: white;
+            padding: 16px 24px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-shrink: 0;   /* 禁止被压缩，始终固定在顶部 */
+        }
+        header h1 { font-size: 18px; font-weight: 600; }
+
+        /* 连接状态指示灯 */
+        #status-dot {
+            width: 10px; height: 10px;
+            border-radius: 50%;
+            background: #ff4444;   /* 默认红色=未连接 */
+            display: inline-block;
+            margin-right: 8px;
+            transition: background 0.3s;
+        }
+        #status-dot.connected { background: #44ff44; }  /* 绿色=已连接 */
+
+        /* ─── 消息滚动区域（占剩余高度）─────────────── */
+        #messages {
+            flex: 1;               /* 撑满剩余空间 */
+            overflow-y: auto;      /* 内容超出时滚动 */
+            padding: 20px;
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+        }
+
+        /* ─── 单条消息气泡 ──────────────────────────── */
+        .message {
+            max-width: 75%;
+            padding: 12px 16px;
+            border-radius: 12px;
+            line-height: 1.6;
+            white-space: pre-wrap;   /* 保留换行符 */
+            word-break: break-word;
+        }
+
+        /* 用户消息：右对齐，深色背景 */
+        .message.user {
+            background: #1a1a2e;
+            color: white;
+            align-self: flex-end;
+            border-bottom-right-radius: 4px;
+        }
+
+        /* Agent 回复：左对齐，白色卡片 */
+        .message.agent {
+            background: white;
+            color: #333;
+            align-self: flex-start;
+            border-bottom-left-radius: 4px;
+            box-shadow: 0 1px 4px rgba(0,0,0,0.1);
+        }
+
+        /* 系统消息：居中，黄色提示 */
+        .message.system {
+            background: #fff3cd;
+            color: #856404;
+            align-self: center;
+            font-size: 13px;
+            padding: 8px 12px;
+            max-width: 90%;
+        }
+
+        /* ─── 打字动画（Agent 思考中）────────────────── */
+        .typing-indicator {
+            background: white;
+            align-self: flex-start;
+            padding: 12px 16px;
+            border-radius: 12px;
+            border-bottom-left-radius: 4px;
+            box-shadow: 0 1px 4px rgba(0,0,0,0.1);
+            display: none;          /* 默认隐藏，处理中才显示 */
+        }
+        .typing-indicator.show { display: block; }
+
+        /* 三个跳动的圆点 */
+        .typing-dots span {
+            display: inline-block;
+            width: 8px; height: 8px;
+            background: #aaa;
+            border-radius: 50%;
+            margin: 0 2px;
+            animation: bounce 1.4s infinite ease-in-out;
+        }
+        .typing-dots span:nth-child(2) { animation-delay: 0.2s; }
+        .typing-dots span:nth-child(3) { animation-delay: 0.4s; }
+        @keyframes bounce {
+            0%, 80%, 100% { transform: scale(0.7); opacity: 0.5; }
+            40%           { transform: scale(1.0); opacity: 1.0; }
+        }
+
+        /* ─── 会话 ID 状态栏 ────────────────────────── */
+        #session-info {
+            font-size: 12px;
+            color: #aaa;
+            padding: 4px 20px;
+            background: white;
+            border-top: 1px solid #f0f0f0;
+            flex-shrink: 0;
+        }
+
+        /* ─── 输入区域 ──────────────────────────────── */
+        #input-area {
+            background: white;
+            border-top: 1px solid #e0e0e0;
+            padding: 16px 20px;
+            display: flex;
+            gap: 12px;
+            flex-shrink: 0;   /* 禁止被压缩，始终固定在底部 */
+        }
+
+        /* 多行文本输入框 */
+        #message-input {
+            flex: 1;
+            padding: 12px 16px;
+            border: 1px solid #ddd;
+            border-radius: 24px;
+            font-size: 15px;
+            outline: none;
+            resize: none;
+            height: 48px;
+            max-height: 120px;   /* 超出后出现滚动条，不无限撑高 */
+            overflow-y: auto;
+            line-height: 1.5;
+            font-family: inherit;
+        }
+        #message-input:focus { border-color: #1a1a2e; }
+
+        /* 发送按钮（圆形） */
+        #send-btn {
+            width: 48px; height: 48px;
+            background: #1a1a2e;
+            color: white;
+            border: none;
+            border-radius: 50%;
+            cursor: pointer;
+            font-size: 20px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            flex-shrink: 0;
+            transition: background 0.2s;
+        }
+        #send-btn:hover   { background: #16213e; }
+        #send-btn:disabled { background: #ccc; cursor: not-allowed; }
+    </style>
+</head>
+<body>
+
+<!-- 顶部导航栏 -->
+<header>
+    <h1>🤖 My OpenClaw</h1>
+    <div>
+        <span id="status-dot"></span>
+        <span id="status-text">连接中...</span>
+    </div>
+</header>
+
+<!-- 消息列表区域 -->
+<div id="messages">
+    <!-- 欢迎系统提示（初始占位，连接后会再加一条） -->
+    <div class="message system">正在连接到 Agent...</div>
+    <!-- 打字动画，始终保持在消息列表最底部 -->
+    <div class="typing-indicator" id="typing">
+        <div class="typing-dots">
+            <span></span><span></span><span></span>
+        </div>
+    </div>
+</div>
+
+<!-- 会话 ID 状态栏 -->
+<div id="session-info">会话 ID：加载中...</div>
+
+<!-- 输入区域 -->
+<div id="input-area">
+    <textarea
+        id="message-input"
+        placeholder="输入消息，Enter 发送 · Shift+Enter 换行"
+        rows="1"
+    ></textarea>
+    <button id="send-btn" disabled>↑</button>
+</div>
+
+<script>
+    // ═══════════════════════════════════════════════════════
+    // 全局状态
+    // ═══════════════════════════════════════════════════════
+
+    // 从 URL 参数读取 session_id；没有则随机生成一个
+    // 作用：刷新页面或分享 URL 后能恢复到同一个会话
+    const params    = new URLSearchParams(window.location.search);
+    let   sessionId = params.get("session") || generateId();
+
+    let ws           = null;    // WebSocket 实例
+    let isProcessing = false;   // 防止 Agent 处理期间重复发送
+
+    // ═══════════════════════════════════════════════════════
+    // DOM 引用（提前缓存，避免每次操作都重新查询）
+    // ═══════════════════════════════════════════════════════
+    const messagesEl   = document.getElementById("messages");
+    const inputEl      = document.getElementById("message-input");
+    const sendBtn      = document.getElementById("send-btn");
+    const statusDot    = document.getElementById("status-dot");
+    const statusText   = document.getElementById("status-text");
+    const typingEl     = document.getElementById("typing");
+    const sessionInfoEl = document.getElementById("session-info");
+
+    // ═══════════════════════════════════════════════════════
+    // WebSocket 连接管理
+    // ═══════════════════════════════════════════════════════
+
+    function connect() {
+        // 使用当前页面的 host（支持本地/部署环境自动适配）
+        const wsUrl = `ws://${window.location.host}/ws/${sessionId}`;
+        ws = new WebSocket(wsUrl);
+
+        ws.onopen = () => {
+            // 连接成功：更新状态栏，启用发送按钮，把 session_id 写进 URL
+            setStatus("connected", "已连接");
+            sendBtn.disabled = false;
+            updateUrl();
+        };
+
+        ws.onclose = () => {
+            // 连接断开：3 秒后自动重连（网络抖动时自愈）
+            setStatus("disconnected", "已断开，3 秒后重连...");
+            sendBtn.disabled = true;
+            isProcessing = false;
+            showTyping(false);
+            setTimeout(connect, 3000);
+        };
+
+        ws.onerror = (e) => {
+            // 连接出错：打印到控制台，不弹窗（onclose 会紧接着触发重连）
+            console.error("WebSocket 错误:", e);
+        };
+
+        ws.onmessage = (event) => {
+            // 收到服务器推送的消息，解析 JSON 后分发处理
+            const data = JSON.parse(event.data);
+            handleServerMessage(data);
+        };
+    }
+
+    // 根据服务器消息的 type 字段分发处理
+    function handleServerMessage(data) {
+        switch (data.type) {
+
+            case "connected":
+                // 服务端确认连接成功，显示欢迎语
+                addSystemMessage(data.message || "已连接到 Agent");
+                sessionInfoEl.textContent = `会话 ID：${sessionId}`;
+                break;
+
+            case "status":
+                // Agent 开始处理：显示打字动画，告知用户等待
+                if (data.status === "processing") {
+                    showTyping(true);
+                }
+                break;
+
+            case "user_message":
+                // 用户消息（来自其他窗口或 HTTP 接口）：显示在界面上
+                addUserMessage(data.content);
+                break;
+
+            case "reply":
+                // Agent 回复完成：隐藏打字动画，展示回复内容，恢复输入
+                showTyping(false);
+                addAgentMessage(data.content);
+                isProcessing = false;
+                sendBtn.disabled = false;
+                break;
+
+            case "error":
+                // 出现错误：隐藏打字动画，显示错误信息，恢复输入
+                showTyping(false);
+                addSystemMessage(`❌ ${data.message}`);
+                isProcessing = false;
+                sendBtn.disabled = false;
+                break;
+
+            case "pong":
+                // 心跳响应，不做任何 UI 操作，静默忽略
+                break;
+
+            default:
+                // 未知消息类型，打印到控制台供调试
+                console.warn("未知消息类型:", data.type, data);
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════
+    // 消息发送与渲染
+    // ═══════════════════════════════════════════════════════
+
+    function sendMessage() {
+        const text = inputEl.value.trim();
+        // 空消息或正在处理时不发送
+        if (!text || isProcessing) return;
+
+        // 清空输入框并重置高度
+        // 注意：用户消息不在这里显示，等服务端广播回来再统一显示
+        // 这样多窗口才能同步看到消息
+        inputEl.value = "";
+        inputEl.style.height = "48px";
+
+        // 标记处理中，禁用发送按钮（防止重复提交）
+        isProcessing = true;
+        sendBtn.disabled = true;
+
+        // 通过 WebSocket 发送给服务端
+        // 服务端处理后会广播 user_message 给所有订阅者（包括当前窗口）
+        ws.send(JSON.stringify({ type: "chat", message: text }));
+    }
+
+    // 渲染用户消息气泡（右对齐深色）
+    function addUserMessage(text) {
+        const div = document.createElement("div");
+        div.className = "message user";
+        div.textContent = text;
+        insertBeforeTyping(div);
+        scrollToBottom();
+    }
+
+    // 渲染 Agent 回复气泡（左对齐白色）
+    function addAgentMessage(text) {
+        const div = document.createElement("div");
+        div.className = "message agent";
+        div.textContent = text;
+        insertBeforeTyping(div);
+        scrollToBottom();
+    }
+
+    // 渲染系统提示（居中黄色）
+    function addSystemMessage(text) {
+        const div = document.createElement("div");
+        div.className = "message system";
+        div.textContent = text;
+        insertBeforeTyping(div);
+        scrollToBottom();
+    }
+
+    // 把新消息插入到打字动画 div 之前，保证动画始终在最底部
+    function insertBeforeTyping(el) {
+        messagesEl.insertBefore(el, typingEl);
+    }
+
+    // 控制打字动画的显示/隐藏
+    function showTyping(show) {
+        typingEl.className = "typing-indicator" + (show ? " show" : "");
+        if (show) scrollToBottom();
+    }
+
+    // 消息列表滚动到最底部
+    function scrollToBottom() {
+        messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
+
+    // ═══════════════════════════════════════════════════════
+    // UI 辅助函数
+    // ═══════════════════════════════════════════════════════
+
+    // 更新顶部状态指示灯和文字
+    function setStatus(state, text) {
+        // state === "connected" 时加 .connected 类（变绿），否则移除（变红）
+        statusDot.className = (state === "connected") ? "connected" : "";
+        statusText.textContent = text;
+    }
+
+    // 把 session_id 写进 URL 参数（不刷新页面）
+    // 作用：刷新页面或复制 URL 都能恢复到当前会话
+    function updateUrl() {
+        const url = new URL(window.location.href);
+        url.searchParams.set("session", sessionId);
+        window.history.replaceState({}, "", url.toString());
+    }
+
+    // 生成随机 8 位 ID（用于创建新会话）
+    function generateId() {
+        return Math.random().toString(36).substr(2, 8);
+    }
+
+    // ═══════════════════════════════════════════════════════
+    // 事件绑定
+    // ═══════════════════════════════════════════════════════
+
+    // 点击发送按钮
+    sendBtn.addEventListener("click", sendMessage);
+
+    // 键盘监听：Enter 发送，Shift+Enter 换行
+    inputEl.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.shiftKey) {
+            e.preventDefault();   // 阻止默认换行行为
+            sendMessage();
+        }
+    });
+
+    // 输入框自动撑高（随内容增多，最高 120px）
+    inputEl.addEventListener("input", () => {
+        inputEl.style.height = "48px";
+        inputEl.style.height = Math.min(inputEl.scrollHeight, 120) + "px";
+    });
+
+    // 心跳：每 30 秒 ping 一次，防止服务端因为空闲超时断开连接
+    setInterval(() => {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: "ping" }));
+        }
+    }, 30000);
+
+    // ═══════════════════════════════════════════════════════
+    // 启动
+    // ═══════════════════════════════════════════════════════
+    connect();
+</script>
+
+</body>
+</html>

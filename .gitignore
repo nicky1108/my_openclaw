@@ -1,0 +1,11 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+data/sessions/
+data/memory/
+data/loop_logs.jsonl
+*.egg-info/
+bakcode/
+test_output.txt

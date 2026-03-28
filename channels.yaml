@@ -1,0 +1,46 @@
+# channels.yaml — 渠道配置文件
+#
+# 格式说明：
+#   channels:                 # 顶层键，固定不变
+#     - type: <渠道类型>       # 必填，必须是已注册的渠道类型名（如 dingtalk / terminal）
+#       name: <显示名称>       # 可选，用于日志识别，不填则用 type
+#       enabled: true/false   # 可选，默认 true；设为 false 则跳过此渠道
+#       params:               # 可选，渠道特定参数，由各渠道的 from_config() 解析
+#         key: value
+#
+# 新增渠道：在 channels 列表下新增一项，按对应渠道的 params 格式填写即可。
+# 不需要改任何 Python 代码。
+#
+# ─────────────────────────────────────────────────────────────────────────────
+
+channels:
+
+  # 钉钉渠道（Stream 模式）
+  # 如何获取 client_id 和 client_secret：
+  #   1. 访问 https://open.dingtalk.com/ 创建企业内部应用
+  #   2. 添加「机器人」能力，消息接收模式选「Stream 模式」
+  #   3. 复制应用的 Client ID 和 Client Secret 填入下方
+  - type: dingtalk
+    name: 钉钉机器人
+    enabled: false          # 设为 true 并填写下方参数后启用
+    params:
+      client_id: YOUR_CLIENT_ID         # 钉钉应用的 AppKey（应用管理后台获取）
+      client_secret: YOUR_CLIENT_SECRET # 钉钉应用的 AppSecret
+
+  # 以下是新增其他渠道的示例（注释掉，供参考）
+  #
+  # Telegram 渠道（需先实现 TelegramAdapter 并注册）：
+  # - type: telegram
+  #   name: 我的 Telegram 机器人
+  #   enabled: false
+  #   params:
+  #     bot_token: YOUR_BOT_TOKEN
+  #
+  # 微信公众号渠道（需先实现 WechatAdapter 并注册）：
+  # - type: wechat
+  #   name: 我的公众号
+  #   enabled: false
+  #   params:
+  #     app_id: YOUR_APP_ID
+  #     app_secret: YOUR_APP_SECRET
+  #     token: YOUR_TOKEN
