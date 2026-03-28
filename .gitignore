@@ -1,11 +1,18 @@
-.env
+data/loop_logs.jsonl
 .venv/
 __pycache__/
 *.pyc
+.env
 .DS_Store
 data/sessions/
 data/memory/
-data/loop_logs.jsonl
 *.egg-info/
-bakcode/
+static/test_approval.html
+.openclaw-sessions/
+.openclaw-memory.json
+memory/
 test_output.txt
+test_approval.sh
+
+# 备份代码目录（不提交到 GitHub）
+bakcode/

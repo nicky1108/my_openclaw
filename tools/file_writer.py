@@ -2,15 +2,21 @@
 tools/file_writer.py — 文件写入工具
 职责：向项目内的文件写入内容（覆盖写，不追加）
 安全：使用 core.fs_safe 统一路径安全检查
+异步（Upgrade 01）：使用 aiofiles 进行非阻塞文件写入
 """
 
-import os  # 用于目录创建、路径操作等系统调用
+import os        # 用于目录创建、路径操作等系统调用
+import aiofiles  # 异步文件 IO 库：write 不阻塞 asyncio 事件循环
 from core.fs_safe import safe_resolve_path  # 引用公共路径安全模块，复用安全检查逻辑
 
 
-def write_file_handler(args: dict, base_dir: str) -> str:
+async def write_file_handler(args: dict, base_dir: str) -> str:
     """
-    向文件写入内容（覆盖写，不追加）。
+    异步向文件写入内容（覆盖写，不追加）。
+
+    为什么用 aiofiles？
+    → 和 file_reader 同理，普通 open() 写入大文件时会阻塞事件循环。
+      aiofiles 把写操作放到线程池，保持事件循环响应。
 
     参数（来自 LLM 的 args dict）：
         path:    要写入的文件路径（相对或绝对均可）
@@ -42,9 +48,10 @@ def write_file_handler(args: dict, base_dir: str) -> str:
     # exist_ok=True 表示目录已存在时不报错，等效于 mkdir -p
     os.makedirs(parent_dir, exist_ok=True)
 
-    # 以 UTF-8 编码覆盖写入文件（'w' 模式 = 覆盖写，不是追加）
-    with open(resolved, "w", encoding="utf-8") as f:
-        f.write(content)
+    # 使用 aiofiles 异步覆盖写入文件，await 期间事件循环可以处理其他请求
+    # 'w' 模式 = 覆盖写，不是追加
+    async with aiofiles.open(resolved, "w", encoding="utf-8") as f:
+        await f.write(content)
 
     # 返回成功信息，包含写入路径和字符数，方便 LLM 确认写入结果
     return f"成功：文件已写入 {resolved}（{len(content)} 字符）"

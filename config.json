@@ -1,0 +1,18 @@
+{
+  "safe_commands": [
+    "ls", "pwd", "cat", "head", "tail", "wc", "find", "grep", "echo",
+    "cut", "uniq", "tr", "sort", "awk", "sed",
+    "python", "python3",
+    "date", "whoami", "uname", "df", "du", "env"
+  ],
+  "dev_extra_commands": [
+    "git", "pip", "npm", "node", "make", "curl", "wget"
+  ],
+  "allowed_origins": [
+    "http://localhost:3000",
+    "http://localhost:8080",
+    "http://127.0.0.1:3000",
+    "http://127.0.0.1:8080"
+  ],
+  "default_provider": "openai"
+}

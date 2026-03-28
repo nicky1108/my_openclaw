@@ -1,12 +1,16 @@
 """
 tools/echo.py — echo 工具
 职责：将输入原样返回，用于测试工具是否正常工作
+升级（Upgrade 01）：handler 改为 async def，与 ToolRegistry.execute() 的 await 对齐
 """
 
 
-def echo_handler(args: dict, base_dir: str) -> str:
+async def echo_handler(args: dict, base_dir: str) -> str:
     """
     echo 工具的执行函数。
+
+    async def：与 ToolRegistry.execute() 的 await 对齐。
+    echo 本身无 IO 操作，改 async 只是为了统一签名规范，不影响性能。
 
     参数（来自 LLM 的 args dict）：
         message: 要回显的消息字符串

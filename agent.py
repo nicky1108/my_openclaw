@@ -3,13 +3,29 @@ agent.py — Agent 核心执行循环
 Step 10：Agent 不再持有 messages 列表，改为接受外部传入的 messages（由 Session 管理）
          新增 run() 方法，作为单轮处理接口；保留 chat() 作为独立命令行兼容接口
 Step 16：新增 _clean_thinking_tags() 函数，过滤 LLM 的思考过程标签（如 MiniMax 的 ∝...∏）
+Upgrade 01：run() 改为 async def，工具调用使用 asyncio.gather() 并发执行
+Upgrade 02：
+  1. LLM 调用改为 async，支持原生 function calling（传入 tools 参数）
+  2. 工具结果消息格式改为 {"role": "tool", "tool_call_id": "...", "content": "..."}
+  3. 新增 stream_turn() 方法：流式版本的 run()，逐 token yield 给 Gateway/WebSocket
+  4. 新增 PromptBuilder 依赖：用于构建 OpenAI function calling 格式的 tools 参数
+Upgrade 03：
+  1. 新增 _invoke_callback() 静态方法：统一处理同步和异步回调
+  2. run_turn() 和 stream_turn() 的回调调用改为 await self._invoke_callback(...)
+Upgrade 07：
+  1. 新增 skill_loader 依赖：用于斜杠命令路由（/weather 北京 → 直接调用 Skill 工具）
+  2. run() 方法开头新增斜杠命令识别逻辑
 """
 
-import re  # 正则表达式，用于过滤思考标签
+import asyncio  # 并发执行多个工具调用
+import re       # 正则表达式，用于过滤思考标签
+import inspect  # 运行时判断函数是否是 async 函数
+from typing import AsyncIterator  # 类型注解：stream_turn 返回异步迭代器
 
 from core.tool_registry import ToolRegistry  # 工具注册表，执行工具并做循环检测
-from core.llm_client import LLMClient        # LLM 客户端，向大模型发请求
-from core.tool_parser import ToolParser      # 工具调用解析器，从 LLM 文本中提取工具调用
+from core.llm_client import LLMClient        # LLM 客户端，向大模型发请求（Upgrade02 升级为 async）
+from core.tool_parser import ToolParser      # 工具调用解析器（Upgrade02 升级为解析 tool_calls dict）
+from core.prompt_builder import PromptBuilder  # Upgrade02 新增：构建 tools 参数
 
 # 最大执行轮数：一次用户消息最多触发 LLM 调用 10 轮
 # 防止 LLM 一直输出工具调用但永不给出最终回复（行为异常）
@@ -25,7 +41,7 @@ def _clean_thinking_tags(text: str) -> str:
 
     支持的标签格式：
     - ∝...∏（MiniMax 思考标签）
-    - <think>...</think>（部分模型的思考标签）
+    - udden_thought...udden_thought（部分模型的思考标签）
     - <thinking>...</thinking>（部分模型的思考标签）
 
     参数：
@@ -37,10 +53,10 @@ def _clean_thinking_tags(text: str) -> str:
     # ∝ 思考标签的正则：匹配 ∝ 开头、∏ 结尾的任意内容（DOTALL 让 . 匹配换行）
     text = re.sub(r'∝.*?∏', '', text, flags=re.DOTALL)
 
-    # <think>...</think> 标签
+    # <think>...</think> 标签（MiniMax 等模型的思考标签）
     text = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL)
 
-    # <thinking>...</thinking> 标签
+    # <thinking>...</thinking> 标签（部分模型的思考标签）
     text = re.sub(r'<thinking>.*?</thinking>', '', text, flags=re.DOTALL)
 
     # 移除首尾空白（思考标签被删后可能留下空行）
@@ -51,13 +67,17 @@ def _clean_thinking_tags(text: str) -> str:
 
 class Agent:
     """
-    Agent 核心类，串联所有模块，实现「思考 → 调用工具 → 再思考」循环。
+    Agent 核心类，串联所有模块，实现「思考 -> 调用工具 -> 再思考」循环。
 
-    Step 10 变化：
-    - 不再持有 self.messages 和 self.system_prompt
-    - 新增 run(messages) 方法：接受完整 messages（含历史），返回最终回复文本
-    - run() 内部产生的新消息（assistant 回复、tool 结果）通过回调写回 Session
-    - 保留 chat() 方法用于简单的命令行场景（内部创建临时 messages 列表）
+    Upgrade 03 变化：
+    - 新增 _invoke_callback() 静态方法：统一处理同步和异步回调
+    - run_turn() 和 stream_turn() 中所有 callback(...) 调用改为 await self._invoke_callback(...)
+
+    Upgrade 02 变化：
+    - 新增 prompt_builder 依赖：用于构建 OpenAI function calling 格式的 tools 参数
+    - run() 改用原生 function calling：LLM 返回结构化 tool_calls，不再解析 XML
+    - 工具结果消息格式改为 {"role": "tool", "tool_call_id": "..."}
+    - 新增 stream_turn() 方法：流式版本，逐 token yield 文字，工具调用完后继续流式输出
 
     和 Session 的分工：
     - Session：持有完整的对话历史，知道从头到尾说了什么
@@ -66,106 +86,300 @@ class Agent:
 
     def __init__(
         self,
-        registry: ToolRegistry,   # 工具注册表，执行所有工具
-        llm_client: LLMClient,    # LLM 客户端，发 API 请求
-        tool_parser: ToolParser,  # 解析 LLM 回复中的工具调用
+        registry: ToolRegistry,         # 工具注册表，执行所有工具
+        llm_client: LLMClient,          # LLM 客户端，发 API 请求（Upgrade02 改为 async）
+        tool_parser: ToolParser,        # 解析 LLM 回复中的工具调用（Upgrade02 改为解析 dict）
+        prompt_builder: PromptBuilder,  # Upgrade02 新增：构建 function calling 的 tools 参数
+        skill_loader=None,              # Upgrade07 新增：SkillLoader 实例，用于斜杠命令路由（可选）
     ):
-        self.registry = registry
-        self.llm_client = llm_client
-        self.tool_parser = tool_parser
-        # Step 10：不再持有 messages 和 system_prompt，它们归 Session 管理
+        self.registry = registry             # 存储工具注册表引用
+        self.llm_client = llm_client         # 存储 LLM 客户端引用
+        self.tool_parser = tool_parser       # 存储工具解析器引用
+        self.prompt_builder = prompt_builder # Upgrade02 新增：存储 PromptBuilder 引用
+        self._skill_loader = skill_loader    # Upgrade07 新增：存储 SkillLoader 引用（用于斜杠命令）
 
-    def run(
+    @staticmethod
+    async def _invoke_callback(callback, *args) -> None:
+        """
+        统一执行回调，兼容同步和异步两种回调函数。
+
+        为什么需要这个方法？
+        → Upgrade02 的回调（如 session.add_assistant_message）是普通同步函数
+        → Upgrade03 新增写盘回调（flush_session）是 async 函数
+        → 调用方（Gateway）不需要关心回调是同步还是异步，统一用这个方法调用
+        → inspect.iscoroutinefunction() 在运行时判断函数类型，自动选择调用方式
+
+        参数：
+            callback: 要调用的函数（同步或 async），传 None 时跳过
+            *args:    传给 callback 的参数
+        """
+        if callback is None:
+            return  # 没有回调，直接跳过，不报错
+        if inspect.iscoroutinefunction(callback):
+            await callback(*args)  # async 函数：await 等待完成
+        else:
+            callback(*args)        # 同步函数：直接调用
+
+    async def run(
         self,
         messages: list[dict],
         on_assistant_message=None,
         on_tool_result=None,
     ) -> str:
         """
-        处理单轮对话，返回 Agent 的最终文字回复。
+        异步处理单轮对话，返回 Agent 的最终文字回复。
+
+        Upgrade03 变化：
+        - 所有 callback(...) 调用改为 await self._invoke_callback(callback, ...)
+        - 支持传入 async 回调函数（如 flush_session）
+
+        Upgrade02 变化：
+        - LLM 调用改为 await self.llm_client.chat()（async，不再用 to_thread 包装）
+        - 传入 tools 参数开启原生 function calling
+        - 工具调用解析改为 self.tool_parser.parse(assistant_message)（传 dict 而非 str）
+        - 工具结果消息格式改为 {"role": "tool", "tool_call_id": "..."}
 
         参数：
             messages:             完整消息历史（由 Session 提供），包含 system + 历史
                                   最后一条应该是用户刚发的 user 消息
-            on_assistant_message: 可选回调，签名 fn(content: str)
+            on_assistant_message: 可选回调，签名 fn(content)
                                   每当 Agent 产生 assistant 消息时调用（追加到 Session）
-            on_tool_result:       可选回调，签名 fn(content: str)
+                                  Upgrade02：传入 dict（含 tool_calls 字段）
+            on_tool_result:       可选回调，签名 fn(content)
                                   每当工具执行完毕时调用（把结果追加到 Session）
+                                  Upgrade02：传入 dict（含 tool_call_id 字段）
 
         返回：
             Agent 的最终文字回复（不含工具调用的那条 assistant 消息内容）
-
-        设计说明：
-        - 为什么用回调而不是直接返回新消息列表？
-          → 回调让 Agent 和 Session 解耦：Agent 不需要知道 Session 的接口
-          → 执行过程中途产生的消息（如多轮工具调用中间的 assistant 消息）可以实时写入 Session
-          → 如果返回列表，调用方要等 run() 全部完成才能保存，中途崩溃会丢失部分历史
         """
         # 重置循环检测器，清除上一轮的调用计数，防止污染本轮
         self.registry.reset_loop_detector()
 
+        # ── Upgrade07 新增：斜杠命令识别（#25）──────────────────────────────
+        # 检查最后一条消息是否是以 / 开头的斜杠命令
+        if self._skill_loader and messages:
+            last_msg = messages[-1]  # 取最后一条消息（应该是用户刚发的）
+            user_text = ""  # 初始化用户文本
+            # 从最后一条消息中提取用户文本（兼容 dict 和 str 两种格式）
+            if isinstance(last_msg, dict) and last_msg.get("role") == "user":
+                user_text = last_msg.get("content", "")  # dict 格式取 content 字段
+            elif isinstance(last_msg, str):
+                user_text = last_msg  # 字符串格式直接使用
+
+            if user_text.startswith("/"):  # 检测到斜杠命令前缀
+                # 解析命令：'/weather 北京' → command='weather', arg='北京'
+                parts = user_text[1:].split(" ", 1)        # 去掉 / 前缀后按空格分割
+                command = parts[0].strip()                  # 斜杠后第一个词是命令名
+                arg = parts[1].strip() if len(parts) > 1 else ""  # 命令后的参数（可能为空）
+
+                # 查找对应 user-invocable Skill
+                skill = self._skill_loader.get_slash_skill(command)
+                if skill and skill.meta.user_invocable:     # Skill 存在且标记为可直接调用
+                    if skill.tool_schemas:                  # Skill 有注册工具
+                        # 取 Skill 第一个工具的名称，构造工具调用
+                        first_schema = skill.tool_schemas[0]
+                        # 兼容两种 schema 格式：嵌套 function 格式和扁平格式
+                        if "function" in first_schema:
+                            first_tool = first_schema["function"]["name"]  # OpenAI function calling 格式
+                        else:
+                            first_tool = first_schema.get("name", "")      # 扁平格式
+                        # 直接执行工具，不走 LLM（斜杠命令的核心价值：跳过 LLM 直接调用）
+                        result = await self.registry.execute(first_tool, {"query": arg})
+                        return str(result)                  # 直接返回工具结果字符串
+                    else:
+                        return f"Skill '{command}' 没有注册工具，无法执行"
+
+        # ── 正常 LLM 多轮对话流程（原有逻辑，不变）───────────────────────────
+
         # 在函数内部维护当前轮次的 messages 副本
-        # 为什么用副本？→ 不修改 Session 传进来的原始 messages，只往副本追加
-        # Session 通过回调来更新自己的 messages，而不是靠 Agent 直接修改
+        # 为什么用副本？-> 不修改 Session 传进来的原始 messages
         current_messages = messages.copy()
+
+        # 构建 OpenAI function calling 格式的 tools 参数
+        # 从注册表获取所有工具定义，由 PromptBuilder 转换为 API 格式
+        tools = self.prompt_builder.build_tools(
+            self.registry.get_definitions()   # 获取所有已注册工具的 ToolDefinition 列表
+        )
 
         # ── 核心执行循环：最多跑 MAX_LOOP_TURNS 轮 ─────────────────────
         for turn in range(MAX_LOOP_TURNS):
 
-            # 发送完整消息历史给 LLM，拿回文字回复
-            llm_response = self.llm_client.chat(current_messages)
+            # Upgrade02：直接 await 异步 LLM 调用，传入 tools 参数开启 function calling
+            # LLMClient.chat() 返回 dict：{"role": "assistant", "content": "...", "tool_calls": [...]}
+            assistant_message = await self.llm_client.chat(
+                current_messages,
+                tools=tools,   # 传入工具定义，让 LLM 知道有哪些工具可以调用
+            )
 
             # 清理思考标签（MiniMax-M2.7 等模型输出的 ∝...∏ 标签）
-            # 在追加到 messages 之前清理，确保：
-            # 1. Session 存储的消息干净
-            # 2. 工具解析不受干扰
-            # 3. 最终返回给用户的消息干净
-            cleaned_response = _clean_thinking_tags(llm_response)
-
-            # 把清理后的 LLM 回复追加到本地副本（让下一轮 LLM 能看到自己刚说的话）
-            current_messages.append({
-                "role": "assistant",
-                "content": cleaned_response,
-            })
-
-            # 通过回调通知 Session：产生了一条 assistant 消息（存储清理后的内容）
-            if on_assistant_message:
-                on_assistant_message(cleaned_response)
-
-            # 尝试解析 LLM 回复中的工具调用
-            tool_calls = self.tool_parser.parse(cleaned_response)
-
-            if not tool_calls:
-                # 没有工具调用 → LLM 直接给出文字回复，本轮结束
-                return cleaned_response
-
-            # 有工具调用 → 依次执行，收集结果
-            tool_results = []
-            for tool_call in tool_calls:
-                # registry.execute 内部已集成 loop_detector 检查
-                result = self.registry.execute(tool_call.name, tool_call.args)
-                tool_results.append(
-                    f"工具 '{tool_call.name}' 执行结果：\n{result}"
+            if assistant_message.get("content"):
+                assistant_message["content"] = _clean_thinking_tags(
+                    assistant_message["content"]
                 )
 
-            # 把工具结果合并为一条 tool 消息
-            tool_result_content = "\n\n".join(tool_results)
+            # 把 assistant 消息追加到本地副本（让下一轮 LLM 能看到自己刚说的话）
+            current_messages.append(assistant_message)
 
-            # 追加到本地副本（供 LLM 下一轮读取）
-            current_messages.append({
-                "role": "tool",
-                "content": tool_result_content,
-            })
+            # 通过回调通知 Session：产生了一条 assistant 消息
+            # Upgrade03：改为 await self._invoke_callback，支持 async 回调
+            await self._invoke_callback(on_assistant_message, assistant_message)
 
-            # 通过回调通知 Session：产生了工具执行结果
-            if on_tool_result:
-                on_tool_result(tool_result_content)
+            # Upgrade02：用新的 ToolParser 解析 assistant 消息 dict
+            # 不再从文本中用正则提取，而是直接读取结构化的 tool_calls 字段
+            parse_result = self.tool_parser.parse(assistant_message)
+
+            if not parse_result.has_tool_calls:
+                # 没有工具调用 -> LLM 直接给出文字回复，本轮结束
+                return assistant_message.get("content", "")
+
+            # 有工具调用 -> 使用 asyncio.gather 并发执行所有工具
+            # Upgrade02：用 tc.args（而非旧的 tc.params），与新 ToolCall 数据结构对齐
+            tasks = [
+                self.registry.execute(tc.name, tc.args)
+                for tc in parse_result.tool_calls
+            ]
+
+            # asyncio.gather：并发执行所有工具，等全部完成后返回结果列表
+            results = await asyncio.gather(*tasks)
+
+            # Upgrade02：工具结果消息改为标准 OpenAI tool role 格式
+            # 每个工具调用对应一条 {"role": "tool", "tool_call_id": "...", "content": "..."}
+            for tc, result in zip(parse_result.tool_calls, results):
+                tool_msg = {
+                    "role": "tool",              # 固定 role = "tool"（OpenAI 规定）
+                    "tool_call_id": tc.call_id,  # 对应 LLM 发起的 tool_call 的 id
+                    "content": str(result),      # 工具执行结果字符串
+                }
+
+                # 追加到本地副本（供 LLM 下一轮读取，关联 tool_call_id 与结果）
+                current_messages.append(tool_msg)
+
+                # 通过回调通知 Session：产生了工具执行结果
+                # Upgrade03：改为 await self._invoke_callback，支持 async 回调
+                await self._invoke_callback(on_tool_result, tool_msg)
 
             # 本轮结束，进入下一轮（LLM 看到工具结果后继续思考）
 
         # 超出最大轮数仍未得到纯文字回复
-        # 返回错误提示，不包含原始回复（避免暴露未完成的思考过程）
         return (
             f"[超出最大循环轮数 {MAX_LOOP_TURNS}] "
             "Agent 未能在限制内完成任务，请重新描述需求或简化请求。"
         )
+
+    async def stream_turn(
+        self,
+        messages: list[dict],
+    ) -> AsyncIterator[dict]:
+        """
+        流式版本的 run：逐 token yield 文字内容，工具调用完成后继续 yield 后续文字。
+
+        yield 格式：
+          {"type": "text_delta",  "delta": "你好"}      <- 文字 token（实时推送给前端）
+          {"type": "tool_start",  "tool_name": "echo"}  <- 工具开始执行（前端可以显示 loading）
+          {"type": "tool_end",    "tool_name": "echo", "result": "..."} <- 工具完成
+          {"type": "done"}                               <- 本轮全部完成
+
+        为什么要单独写这个方法，而不是在 run 里加 stream 参数？
+        -> run 是非流式的，一次性返回完整结果，用于 Channel 渠道（钉钉消息发完整回复）。
+          stream_turn 是流式的，逐步 yield，用于 WebSocket 连接（Web UI 实时显示）。
+          两种场景需求不同，分开方法更清晰，不互相干扰。
+        """
+        # 构建 OpenAI function calling 格式的 tools 参数
+        tools = self.prompt_builder.build_tools(
+            self.registry.get_definitions()   # 获取所有已注册工具的 ToolDefinition 列表
+        )
+
+        # 流式调用 LLM
+        full_content = ""             # 缓存完整文字内容
+        pending_tool_calls = []       # 收集本轮所有工具调用，流结束后一并执行
+
+        # thinking 标签过滤状态机：
+        # 流式模式下 <think>...</think> 是逐 token 到达的，单个 delta 匹配不到完整标签。
+        # 用状态机跟踪：遇到 < 开始缓冲，判断是否是 <think> 开头；
+        # 在 <think> 和 </think> 之间的内容全部丢弃。
+        in_think_block = False   # 当前是否在 <think>...</think> 块内
+        tag_buffer = ""          # 缓冲区：暂存可能是标签的字符片段
+
+        async for event in self.llm_client.stream_chat(messages, tools=tools):
+            if event["type"] == "text_delta":
+                delta = event["delta"]
+
+                # 逐字符处理，过滤 <think>...</think> 块
+                output = ""   # 本次 delta 最终要 yield 的文字
+                for ch in delta:
+                    if in_think_block:
+                        # 在 think 块内：所有字符都丢弃，只监听 </think> 结束标签
+                        tag_buffer += ch
+                        if tag_buffer.endswith("</think>"):
+                            # think 块结束，清空缓冲，切回正常模式
+                            in_think_block = False
+                            tag_buffer = ""
+                    elif tag_buffer:
+                        # 有缓冲（之前遇到了 < 字符，正在判断是否是 <think> 标签）
+                        tag_buffer += ch
+                        if tag_buffer == "<think>"[:len(tag_buffer)]:
+                            # 目前还像是 <think> 标签的前缀，继续缓冲
+                            if tag_buffer == "<think>":
+                                # 确认是 <think> 标签，进入 think 块模式
+                                in_think_block = True
+                                tag_buffer = ""
+                        else:
+                            # 不是 <think> 标签（比如 <tool> 等其他内容），把缓冲内容全部输出
+                            output += tag_buffer
+                            tag_buffer = ""
+                    elif ch == "<":
+                        # 遇到 < 字符，开始缓冲，判断是否是 <think> 标签
+                        tag_buffer = "<"
+                    else:
+                        # 普通字符，直接输出
+                        output += ch
+
+                if output:
+                    yield {"type": "text_delta", "delta": output}
+
+            elif event["type"] == "tool_call":
+                # 工具调用：先通知前端（显示 loading），然后收集等待执行
+                tc_dict = event["tool_call"]   # 完整的 tool_call dict
+                yield {"type": "tool_start", "tool_name": tc_dict["function"]["name"]}
+                pending_tool_calls.append(tc_dict)   # 存起来等流结束后执行
+
+            elif event["type"] == "done":
+                # 保存完整文字内容，并过滤 thinking 标签
+                full_content = _clean_thinking_tags(event["full_content"])
+
+        # 流结束，执行所有工具调用（如果有的话）
+        if pending_tool_calls:
+            # 把 assistant 消息（含 tool_calls）追加到 messages
+            assistant_msg = {
+                "role": "assistant",
+                "content": full_content,              # 文字部分（可能为空）
+                "tool_calls": pending_tool_calls,     # 工具调用列表
+            }
+            messages.append(assistant_msg)   # 追加到消息历史
+
+            # 解析 tool_calls（统一用 ToolParser 解析，获取 ToolCall 对象列表）
+            parse_result = self.tool_parser.parse(assistant_msg)
+
+            # 并发执行所有工具（asyncio.gather，Upgrade01 已支持）
+            tasks = [
+                self.registry.execute(tc.name, tc.args)
+                for tc in parse_result.tool_calls
+            ]
+            results = await asyncio.gather(*tasks)   # 等所有工具执行完成
+
+            # 把工具结果追加到 messages，通知前端工具完成
+            for tc, result in zip(parse_result.tool_calls, results):
+                messages.append({
+                    "role": "tool",              # 标准 OpenAI tool role
+                    "tool_call_id": tc.call_id,  # 关联工具调用 ID
+                    "content": str(result),      # 工具执行结果
+                })
+                # yield 工具完成事件，前端可以隐藏 loading 并显示结果
+                yield {"type": "tool_end", "tool_name": tc.name, "result": str(result)}
+
+            # 工具执行完后，继续流式调用 LLM 获取最终回复（递归调用）
+            async for event in self.stream_turn(messages):
+                yield event
+            return   # 递归调用完后直接返回，不再 yield done
+
+        yield {"type": "done"}   # 没有工具调用，直接结束

@@ -1,19 +1,22 @@
 """
-skills/skill_loader.py — Skill 插件加载器
-Step 14：实现 Skill 插件系统的核心机制：
-  1. 扫描 skills/ 目录，自动发现所有含 SKILL.md 的子目录
-  2. 解析 SKILL.md 的 YAML 头部（元数据）和 Markdown 正文（使用说明）
-  3. 动态 import 每个 Skill 的 tools.py，提取工具 handler 和定义
-  4. 支持热加载：运行中新增 Skill 目录，调用 reload() 即可加载
+skills/skill_loader.py — Skill 插件加载器（Upgrade 07）
+在 Step14 基础上升级：
+  1. 多目录支持（#24）：接受 skills_dirs 参数，按优先级顺序加载，同名 Skill 高优先级覆盖
+  2. 工具隔离（#25）：每个 Skill 工具绑定 base_dir，解析 allowed-tools 白名单
+  3. 斜杠命令（#25）：user-invocable=true 的 Skill 支持 /skill_name 触发
 """
 
-import os                          # 文件系统操作（路径、目录扫描）
-import re                          # 正则表达式（解析 YAML 头部分隔符）
-import importlib.util              # 动态 import 模块（按文件路径加载 tools.py）
-from dataclasses import dataclass, field  # 数据类（简洁定义数据结构，自动生成 __init__）
-from typing import Optional        # Optional[X] 表示该字段可以是 X 或 None
+import os                          # 路径操作（拼接 Skill 目录、判断文件是否存在）
+import re                          # 正则（提取 SKILL.md 的 YAML 头部）
+import asyncio                     # 用于判断 handler 是否是协程函数（iscoroutinefunction）
+import importlib.util              # 动态 import tools.py（按文件路径加载模块）
+from dataclasses import dataclass, field  # 轻量数据类（自动生成 __init__、__repr__）
+from typing import Optional, Callable     # 类型注解（Optional 表示可为 None，Callable 表示可调用对象）
 
 import yaml                        # 解析 YAML 格式（pip install pyyaml）
+
+import logging                     # 标准日志模块，替代 print 输出，支持日志级别控制
+logger = logging.getLogger(__name__)  # 获取当前模块的 logger 实例，日志名会自动带模块路径
 
 
 # ── 数据结构定义 ──────────────────────────────────────────────────────────────
@@ -21,156 +24,227 @@ import yaml                        # 解析 YAML 格式（pip install pyyaml）
 @dataclass
 class SkillMeta:
     """
-    Skill 的元数据，从 SKILL.md 文件的 YAML 头部解析而来。
-
-    OpenClaw 官方 YAML 头部只允许以下字段（其余字段会被验证器拒绝）：
-        name          — Skill 名称（必填）
-        description   — Skill 简介，需含 "Use when" 和 "NOT for"（必填）
-        license       — 许可证（可选）
-        allowed-tools — 允许调用的工具列表（可选）
-        metadata      — 自定义元数据（可选）
-
-    标准 YAML 头部示例：
-        ---
-        name: weather
-        description: "查询城市天气。Use when: 用户询问天气时。NOT for: 历史数据。"
-        ---
-
-    注意：SKILL.md 里不需要写 version 字段。
-    version 是 SkillMeta 的内部字段，当 SKILL.md 没有提供时自动填默认值 "1.0.0"。
+    Skill 元数据，从 SKILL.md 的 YAML 头部解析而来。
+    YAML 头白名单字段：name、description、license、allowed-tools、metadata
+    （注意：不允许 version、tools、author 字段，这是 OpenClaw 规范要求）
     """
-    name: str                           # Skill 名称（唯一标识）
-    description: str                    # Skill 简介（展示给用户和管理接口）
-    version: str = "1.0.0"              # 内部版本号，SKILL.md 无需写此字段，默认 "1.0.0"
-    path: str = ""                      # Skill 目录的绝对路径（加载 tools.py 时用）
+    name: str                               # Skill 唯一名称（目录名即是标识）
+    description: str                        # 使用说明，含 Use when / NOT for
+    version: str = "1.0.0"                  # 内部版本号，SKILL.md 无需写，默认 1.0.0
+    path: str = ""                          # 该 Skill 目录的绝对路径
+    allowed_tools: list = field(default_factory=list)   # 允许调用的工具名白名单（空表示不限制）
+    user_invocable: bool = False            # 是否支持斜杠命令（/name arg）触发
+    license: str = ""                       # 许可证（可选）
 
 
 @dataclass
 class LoadedSkill:
     """
-    已成功加载的 Skill，包含元数据、使用说明、以及工具 handler 映射。
-    这是 SkillLoader 对外暴露的完整 Skill 对象。
+    已成功加载的完整 Skill 对象，供 server.py / agent.py 使用。
     """
-    meta: SkillMeta                     # Skill 元数据
-    instructions: str                   # SKILL.md 正文（Markdown 格式，注入 System Prompt）
-    handlers: dict                      # { 工具名: handler 函数 }，注册到 ToolRegistry 时用
-    tool_schemas: list                  # 工具 schema 列表（每项是 dict，描述工具名/参数/说明）
+    meta: SkillMeta                         # 元数据（名称、描述、路径等）
+    instructions: str                       # SKILL.md 正文（注入 System Prompt 时用）
+    handlers: dict                          # { 工具名: async handler }，已做 base_dir 注入和 ToolRegistry 兼容包装
+    tool_schemas: list                      # 工具 schema 列表（每项是 dict，描述工具名/参数/说明）
+
+
+# ── YAML 白名单字段 ────────────────────────────────────────────────────────────
+
+# 允许出现在 SKILL.md YAML 头部的字段集合，用于校验
+_ALLOWED_YAML_KEYS = {"name", "description", "license", "allowed-tools", "metadata"}
+
+# 禁止出现在 YAML 头部的字段（OpenClaw 规范不允许 version、tools、author）
+_FORBIDDEN_YAML_KEYS = {"version", "tools", "author"}
 
 
 # ── SkillLoader 主类 ──────────────────────────────────────────────────────────
 
 class SkillLoader:
     """
-    Skill 加载器。
-
-    核心能力：
-    - scan_and_load()：扫描目录，首次加载所有 Skill
-    - reload()：热加载，只加载新增的 Skill（不重启服务）
-    - get_handlers()：返回所有 Skill 工具的 { 工具名: handler } 映射
-    - get_tool_schemas()：返回所有 Skill 工具的 schema 列表（注册到 ToolRegistry）
-    - get_system_context()：返回所有 Skill 的使用说明（注入 System Prompt）
+    Skill 加载器（Upgrade 07）。
+    多目录优先级：列表越靠前优先级越高（通常 [workspace_skills, user_skills, bundled_skills]）。
+    同名 Skill 高优先级覆盖低优先级——workspace 定制版可以覆盖 user 级默认版。
     """
 
-    def __init__(self, skills_dir: str = "skills"):
-        # 转为绝对路径，保证在任何工作目录下都能找到 skills/
-        self.skills_dir = os.path.abspath(skills_dir)
-        # 已加载的 Skill 字典：{ skill_name: LoadedSkill }
-        self._loaded: dict[str, LoadedSkill] = {}
-
-    # ── 公开接口 ──────────────────────────────────────────────────────────────
-
-    def scan_and_load(self) -> list[LoadedSkill]:
+    def __init__(self, skills_dirs: list[str]):
         """
-        扫描 skills/ 目录，加载所有含 SKILL.md 的子目录。
-        首次启动时调用。
-        返回：成功加载的 LoadedSkill 列表。
+        初始化加载器，接受多个 Skill 目录。
+        :param skills_dirs: Skill 目录路径列表，优先级从高到低（index=0 最高优先级）
         """
-        # 如果 skills/ 目录不存在，自动创建（防止首次运行报错）
-        if not os.path.exists(self.skills_dir):
-            os.makedirs(self.skills_dir, exist_ok=True)
-            print(f"[SkillLoader] 创建 skills 目录: {self.skills_dir}")
-            return []
+        # 只保留实际存在的目录，避免后续扫描报错（os.path.isdir 不存在时返回 False）
+        self.skills_dirs: list[str] = [d for d in skills_dirs if os.path.isdir(d)]
+        # 已加载的 Skill 字典：{ skill_name: LoadedSkill }，按名称索引方便快速查找
+        self._skills: dict[str, LoadedSkill] = {}
+        # 初始加载一次（构造时就扫描所有目录）
+        self._load_all()
 
-        loaded = []
-        # 遍历 skills/ 下的所有条目
-        for entry in sorted(os.listdir(self.skills_dir)):
-            skill_path = os.path.join(self.skills_dir, entry)
+    # ── 内部方法：全量扫描加载 ────────────────────────────────────────────────
 
-            # 跳过非目录（如 __init__.py、skill_loader.py 本身等文件）
-            if not os.path.isdir(skill_path):
+    def _load_all(self) -> None:
+        """
+        从所有目录扫描 Skill，按优先级逆序加载（低优先级先装，高优先级后覆盖）。
+        逆序原因：Python dict 后写的 key 会覆盖先写的，符合「高优先级覆盖」语义。
+        """
+        result: dict[str, LoadedSkill] = {}  # 临时结果字典，加载完后整体替换 self._skills
+        # 从列表末尾（最低优先级）开始加载，让高优先级目录的 Skill 覆盖低优先级
+        for skills_dir in reversed(self.skills_dirs):
+            dir_skills = self._scan_dir(skills_dir)  # 扫描单个目录
+            result.update(dir_skills)                 # 高优先级目录的同名 Skill 覆盖低优先级
+        self._skills = result  # 整体替换，保证 reload 时不会出现半加载状态
+        logger.info(f"[SkillLoader] 加载完成，共 {len(self._skills)} 个 Skill: {list(self._skills.keys())}")
+
+    def _scan_dir(self, skills_dir: str) -> dict[str, LoadedSkill]:
+        """
+        扫描单个目录，返回 { skill_name: LoadedSkill }。
+        每个子目录如果包含 SKILL.md 和 tools.py，就尝试加载。
+        """
+        result = {}  # 本目录的加载结果
+        for entry in os.scandir(skills_dir):  # os.scandir 比 listdir 更高效，返回 DirEntry 对象
+            if not entry.is_dir():             # 跳过非目录项（如 __init__.py 等文件）
                 continue
-
-            # 跳过没有 SKILL.md 的目录（不是合法 Skill）
-            skill_md_path = os.path.join(skill_path, "SKILL.md")
-            if not os.path.exists(skill_md_path):
+            skill_dir = entry.path             # 子目录的完整路径
+            skill_md = os.path.join(skill_dir, "SKILL.md")   # SKILL.md 路径
+            tools_py = os.path.join(skill_dir, "tools.py")   # tools.py 路径
+            if not os.path.isfile(skill_md):   # 必须有 SKILL.md，否则不是合法 Skill
                 continue
-
-            # 尝试加载，出错时打印日志但不中断整体流程
-            try:
-                skill = self._load_one(skill_path)
-                if skill:
-                    self._loaded[skill.meta.name] = skill
-                    loaded.append(skill)
-                    print(
-                        f"[SkillLoader] 加载 Skill: {skill.meta.name} "
-                        f"({len(skill.handlers)} 个工具)"
-                    )
-            except Exception as e:
-                print(f"[SkillLoader] 加载失败 [{entry}]: {e}")
-
-        return loaded
-
-    def reload(self) -> list[str]:
-        """
-        热加载：重新扫描目录，只加载新增的 Skill。
-        已加载的 Skill 保持不变（避免中断正在进行的对话）。
-        返回：新加载的 Skill 名称列表。
-        """
-        if not os.path.exists(self.skills_dir):
-            return []
-
-        new_names = []
-        for entry in sorted(os.listdir(self.skills_dir)):
-            skill_path = os.path.join(self.skills_dir, entry)
-            if not os.path.isdir(skill_path):
+            if not os.path.isfile(tools_py):   # 必须有 tools.py，否则无工具可注册
+                logger.warning(f"[SkillLoader] {skill_dir}: 有 SKILL.md 但缺少 tools.py，跳过")
                 continue
+            skill = self._load_one(skill_dir)  # 尝试加载单个 Skill
+            if skill:                          # 加载成功则加入结果字典
+                result[skill.meta.name] = skill
+        return result
 
-            skill_md_path = os.path.join(skill_path, "SKILL.md")
-            if not os.path.exists(skill_md_path):
-                continue
-
-            try:
-                skill = self._load_one(skill_path)
-                if skill and skill.meta.name not in self._loaded:
-                    # 只把之前没加载过的 Skill 加进来
-                    self._loaded[skill.meta.name] = skill
-                    new_names.append(skill.meta.name)
-                    print(f"[SkillLoader] 热加载新 Skill: {skill.meta.name}")
-            except Exception as e:
-                print(f"[SkillLoader] 热加载失败 [{entry}]: {e}")
-
-        return new_names
-
-    def get_handlers(self) -> dict:
+    def _load_one(self, skill_dir: str) -> Optional[LoadedSkill]:
         """
-        返回所有已加载 Skill 的工具 handler 合并字典。
-        格式：{ "get_weather": <function>, "tool_b": <function>, ... }
-        注册到 ToolRegistry 时使用。
+        加载单个 Skill 目录，返回 LoadedSkill 或 None（加载失败时）。
         """
-        merged = {}
-        for skill in self._loaded.values():
-            merged.update(skill.handlers)  # 若不同 Skill 有同名工具，后加载的覆盖先加载的
-        return merged
+        skill_md_path = os.path.join(skill_dir, "SKILL.md")   # SKILL.md 完整路径
+        tools_py_path = os.path.join(skill_dir, "tools.py")   # tools.py 完整路径
 
-    def get_tool_schemas(self) -> list:
+        # 1. 读取 SKILL.md 文件内容
+        try:
+            with open(skill_md_path, "r", encoding="utf-8") as f:
+                content = f.read()  # 读取整个文件内容（YAML 头部 + 正文）
+        except OSError as e:
+            logger.error(f"[SkillLoader] 读取 {skill_md_path} 失败：{e}")
+            return None  # 文件读取失败，返回 None 跳过此 Skill
+
+        # 2. 解析 SKILL.md（YAML 头部 + Markdown 正文）
+        meta, instructions = self._parse_skill_md(content, skill_dir)
+        if meta is None:
+            return None  # 解析失败（缺少必填字段或包含禁止字段），跳过
+
+        # 3. 动态 import tools.py，执行模块代码
+        try:
+            spec = importlib.util.spec_from_file_location(
+                f"skill_{meta.name}_tools", tools_py_path
+            )  # 用唯一模块名避免多 Skill 间命名冲突（skill_weather_tools、skill_hello_tools 等）
+            module = importlib.util.module_from_spec(spec)  # 创建模块对象
+            spec.loader.exec_module(module)                 # 执行 tools.py 文件代码
+        except Exception as e:
+            logger.error(f"[SkillLoader] import {tools_py_path} 失败：{e}")
+            return None  # tools.py 执行失败，跳过
+
+        # 4. 提取 SKILL_HANDLERS 和 SKILL_TOOL_SCHEMAS（约定导出变量名）
+        handlers: dict = getattr(module, "SKILL_HANDLERS", {})     # handler 字典
+        tool_schemas: list = getattr(module, "SKILL_TOOL_SCHEMAS", [])  # 工具 schema 列表
+
+        if not handlers:
+            logger.warning(f"[SkillLoader] {skill_dir}: tools.py 没有 SKILL_HANDLERS，跳过")
+            return None  # 没有 handler 则无法注册工具
+
+        # 5. 工具隔离（#25）：给每个 handler 包装 base_dir 注入 + ToolRegistry 兼容层
+        isolated_handlers = _inject_base_dir(handlers, skill_dir, meta.allowed_tools)
+
+        logger.info(f"[SkillLoader] 加载 Skill: {meta.name} ({skill_dir})")
+        return LoadedSkill(
+            meta=meta,                         # 元数据
+            instructions=instructions,         # 正文（注入 System Prompt）
+            handlers=isolated_handlers,        # 隔离后的 handler 字典
+            tool_schemas=tool_schemas,         # 工具 schema 列表
+        )
+
+    def _parse_skill_md(
+        self, content: str, skill_dir: str
+    ) -> tuple[Optional[SkillMeta], str]:
         """
-        返回所有已加载 Skill 工具的 schema 列表（合并）。
-        每项是描述该工具名称、参数、说明的字典，用于注册到 ToolRegistry。
+        解析 SKILL.md 文件内容。
+        返回 (SkillMeta, instructions正文) 或 (None, "") 表示解析失败。
+
+        SKILL.md 格式：
+            ---
+            name: weather
+            description: "..."
+            ---
+            正文 Markdown（注入 System Prompt 时用）
         """
-        schemas = []
-        for skill in self._loaded.values():
-            schemas.extend(skill.tool_schemas)  # 把每个 Skill 的 schema 列表拼接
-        return schemas
+        # 匹配 --- ... --- 格式的 YAML 头部（DOTALL 让 . 匹配换行符）
+        yaml_match = re.match(r"^---\s*\n(.*?)\n---\s*\n?(.*)", content, re.DOTALL)
+        if not yaml_match:
+            logger.warning(f"[SkillLoader] {skill_dir}/SKILL.md: 没有 YAML 头部，跳过")
+            return None, ""  # 没有 YAML 头部不是合法 Skill
+
+        yaml_str = yaml_match.group(1)                # YAML 头部文本
+        instructions = yaml_match.group(2).strip()    # 正文（注入 System Prompt 时用）
+
+        try:
+            meta_dict = yaml.safe_load(yaml_str) or {}  # safe_load 防止 YAML 注入攻击
+        except yaml.YAMLError as e:
+            logger.error(f"[SkillLoader] {skill_dir}/SKILL.md: YAML 解析失败 {e}")
+            return None, ""  # YAML 格式错误，跳过
+
+        # 检查禁止字段（OpenClaw 规范不允许 version、tools、author）
+        forbidden = set(meta_dict.keys()) & _FORBIDDEN_YAML_KEYS
+        if forbidden:
+            logger.warning(
+                f"[SkillLoader] {skill_dir}/SKILL.md 包含禁止字段 {forbidden}，跳过"
+            )
+            return None, ""  # 包含禁止字段，拒绝加载
+
+        # 必填字段校验（name 和 description 缺一不可）
+        if "name" not in meta_dict or "description" not in meta_dict:
+            logger.warning(f"[SkillLoader] {skill_dir}/SKILL.md 缺少 name 或 description，跳过")
+            return None, ""
+
+        # 构建 SkillMeta 数据对象
+        meta = SkillMeta(
+            name=meta_dict["name"],                            # Skill 唯一名称
+            description=meta_dict["description"],              # 使用说明
+            path=os.path.abspath(skill_dir),                   # 绝对路径，工具隔离时用
+            allowed_tools=meta_dict.get("allowed-tools", []),  # 工具白名单，空列表表示不限制
+            user_invocable=bool(
+                (meta_dict.get("metadata") or {}).get("user-invocable", False)
+            ),  # 从 metadata.user-invocable 读取，兼容 YAML 嵌套结构
+            license=meta_dict.get("license", ""),              # 许可证（可选）
+        )
+        return meta, instructions
+
+    # ── 公开 API ───────────────────────────────────────────────────────────────
+
+    def reload(self) -> None:
+        """重新扫描所有目录，全量热加载 Skill（由文件监听器调用）。"""
+        logger.info("[SkillLoader] 触发热加载，重新扫描所有 Skill 目录...")
+        self._load_all()  # 全量重新加载，覆盖旧的 _skills 字典
+
+    def all_skills(self) -> list[LoadedSkill]:
+        """返回已加载的所有 Skill 列表。"""
+        return list(self._skills.values())  # dict.values() 转 list
+
+    def get_skill(self, name: str) -> Optional[LoadedSkill]:
+        """按名称获取 Skill，不存在返回 None。"""
+        return self._skills.get(name)  # dict.get 不存在时返回 None
+
+    def invocable_skills(self) -> list[LoadedSkill]:
+        """返回 user_invocable=True 的 Skill 列表（支持斜杠命令的 Skill）。"""
+        return [s for s in self._skills.values() if s.meta.user_invocable]
+
+    def get_slash_skill(self, command: str) -> Optional[LoadedSkill]:
+        """
+        根据斜杠命令名查找对应的 Skill。
+        命令格式：'/weather 北京' → command='weather'
+        """
+        return self._skills.get(command)  # Skill name 即斜杠命令名
 
     def get_system_context(self) -> str:
         """
@@ -178,17 +252,17 @@ class SkillLoader:
         包含每个 Skill 的名称、简介和 SKILL.md 正文（使用说明）。
         LLM 读到这些内容后，才知道什么时候该用哪个 Skill 的工具。
         """
-        if not self._loaded:
+        if not self._skills:
             return ""  # 没有 Skill 时返回空字符串，不影响 System Prompt
 
-        parts = ["## 已加载的 Skill 插件\n"]
-        for skill in self._loaded.values():
-            parts.append(f"### {skill.meta.name}（{skill.meta.description}）\n")
+        parts = ["## 已加载的 Skill 插件\n"]  # 标题行
+        for skill in self._skills.values():
+            parts.append(f"### {skill.meta.name}（{skill.meta.description}）\n")  # 每个 Skill 的名称和描述
             if skill.instructions:
-                parts.append(skill.instructions.strip() + "\n")
+                parts.append(skill.instructions.strip() + "\n")  # 正文内容
             parts.append("")  # 空行分隔不同 Skill
 
-        return "\n".join(parts)
+        return "\n".join(parts)  # 拼接为完整字符串
 
     def list_skills(self) -> list[dict]:
         """
@@ -196,151 +270,107 @@ class SkillLoader:
         """
         return [
             {
-                "name": skill.meta.name,
-                "description": skill.meta.description,
-                "version": skill.meta.version,
-                "tool_count": len(skill.handlers),
-                "path": skill.meta.path,
+                "name": skill.meta.name,                  # Skill 名称
+                "description": skill.meta.description,    # 描述
+                "version": skill.meta.version,            # 版本号
+                "tool_count": len(skill.handlers),        # 工具数量
+                "path": skill.meta.path,                  # 目录路径
+                "allowed_tools": skill.meta.allowed_tools,  # 工具白名单
+                "user_invocable": skill.meta.user_invocable,  # 是否支持斜杠命令
             }
-            for skill in self._loaded.values()
+            for skill in self._skills.values()
         ]
 
-    # ── 私有方法 ──────────────────────────────────────────────────────────────
-
-    def _load_one(self, skill_path: str) -> Optional[LoadedSkill]:
-        """加载单个 Skill 目录"""
-        # 第一步：读取并解析 SKILL.md
-        skill_md_path = os.path.join(skill_path, "SKILL.md")
-        raw = open(skill_md_path, "r", encoding="utf-8").read()
-        meta, instructions = self._parse_skill_md(raw, skill_path)
-
-        # 第二步：尝试加载 tools.py（可选，没有 tools.py 也算合法 Skill）
-        handlers: dict = {}
-        tool_schemas: list = []
-        tools_py_path = os.path.join(skill_path, "tools.py")
-        if os.path.exists(tools_py_path):
-            handlers, tool_schemas = self._load_tools_py(tools_py_path, meta.name)
-
-        return LoadedSkill(
-            meta=meta,
-            instructions=instructions,
-            handlers=handlers,
-            tool_schemas=tool_schemas,
-        )
-
-    def _parse_skill_md(self, content: str, skill_path: str) -> tuple:
+    def get_handlers(self) -> dict:
         """
-        解析 SKILL.md：分离 YAML 头部和 Markdown 正文。
-        YAML 头部格式：以 '---' 开头和结尾，夹在两者之间的是 YAML 内容。
-        正文：YAML 头部之后的所有内容。
+        返回所有已加载 Skill 的工具 handler 合并字典。
+        格式：{ "get_weather": <function>, "hello_greet": <function>, ... }
+        注册到 ToolRegistry 时使用。
         """
-        # 正则：匹配文件开头的 --- ... --- 块（DOTALL 让 . 匹配换行符）
-        yaml_pattern = re.compile(r'^---\s*\n(.*?)\n---\s*\n', re.DOTALL)
-        match = yaml_pattern.match(content)
+        merged = {}  # 合并所有 Skill 的 handler
+        for skill in self._skills.values():
+            merged.update(skill.handlers)  # 同名工具后加载的覆盖先加载的
+        return merged
 
-        if match:
-            yaml_str = match.group(1)          # 提取 YAML 内容字符串
-            instructions = content[match.end():]  # YAML 头部之后的所有内容即为正文
-            meta_dict = yaml.safe_load(yaml_str) or {}  # 解析 YAML，safe_load 防止注入
-        else:
-            # 没有 YAML 头部：用目录名作为 name，正文就是整个文件内容
-            meta_dict = {}
-            instructions = content
-
-        meta = SkillMeta(
-            name=meta_dict.get("name", os.path.basename(skill_path)),  # 没有 name 则用目录名
-            description=meta_dict.get("description", ""),
-            version=meta_dict.get("version", "1.0.0"),
-            path=skill_path,
-        )
-
-        return meta, instructions.strip()
-
-    def _load_tools_py(self, tools_py_path: str, skill_name: str) -> tuple:
+    def get_tool_schemas(self) -> list:
         """
-        动态 import tools.py，提取 SKILL_TOOLS 和 SKILL_HANDLERS。
-
-        约定（tools.py 必须遵守）：
-        - SKILL_HANDLERS：dict，格式 { "工具名": handler_函数 }
-        - SKILL_TOOL_SCHEMAS：list，格式 [{ "name": ..., "description": ..., "parameters": ... }, ...]
-
-        注意：Skill handler 签名是 async (params: dict) -> ToolResult，
-        需要包装成 (args: dict, base_dir: str) -> str 以兼容 ToolRegistry。
+        返回所有已加载 Skill 工具的 schema 列表（合并）。
+        每项是描述该工具名称、参数、说明的字典，用于注册到 ToolRegistry。
         """
-        # importlib.util 允许按文件路径动态加载模块，不依赖 sys.path
-        spec = importlib.util.spec_from_file_location(
-            f"skill_{skill_name}_tools",   # 模块名（唯一即可，不会冲突）
-            tools_py_path
-        )
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)  # 实际执行模块代码，相当于 import
+        schemas = []  # 收集所有 Skill 的 schema
+        for skill in self._skills.values():
+            schemas.extend(skill.tool_schemas)  # 把每个 Skill 的 schema 列表拼接
+        return schemas
 
-        # 提取 handler 字典
-        raw_handlers = {}
-        if hasattr(module, "SKILL_HANDLERS"):
-            raw_handlers = module.SKILL_HANDLERS  # { 工具名: handler 函数 }
-        else:
-            print(f"[SkillLoader] 警告: {tools_py_path} 缺少 SKILL_HANDLERS，该 Skill 无工具可注册")
 
-        # 包装 handler 使其兼容 ToolRegistry 的调用签名
-        # Skill handler: async (params: dict) -> ToolResult
-        # ToolRegistry 期望: (args: dict, base_dir: str) -> str
-        handlers = {}
-        for tool_name, handler in raw_handlers.items():
-            handlers[tool_name] = self._wrap_skill_handler(handler, tool_name)
+# ── 工具隔离辅助函数 ───────────────────────────────────────────────────────────
 
-        # 提取工具 schema 列表
-        tool_schemas = []
-        if hasattr(module, "SKILL_TOOL_SCHEMAS"):
-            tool_schemas = module.SKILL_TOOL_SCHEMAS  # 工具描述列表，注册到 ToolRegistry 时用
-        else:
-            print(f"[SkillLoader] 警告: {tools_py_path} 缺少 SKILL_TOOL_SCHEMAS")
+def _inject_base_dir(
+    handlers: dict,
+    skill_dir: str,
+    allowed_tools: list,
+) -> dict:
+    """
+    给每个 Skill handler 注入 base_dir 参数，实现文件访问隔离。
+    同时包装成 ToolRegistry 兼容格式（接受 args, base_dir 两个参数，返回 str）。
 
-        return handlers, tool_schemas
+    如果 allowed_tools 非空，只保留白名单内的 handler（其余工具对该 Skill 不可见）。
 
-    def _wrap_skill_handler(self, handler, tool_name: str):
-        """
-        包装 Skill handler，使其兼容 ToolRegistry 的调用签名。
+    原理：
+    - 返回一个包装过的 handler dict，每个 handler 在被调用时会忽略 ToolRegistry 传入的 base_dir
+    - 改为注入 Skill 自己的目录路径作为 _base_dir
+    - fs_safe._safe_resolve_path() 用 base_dir 做边界检查，拒绝越界路径
+    - allowed_tools 为空表示「不限制」，非空表示「只允许列表内的工具」
+    """
+    isolated = {}  # 隔离后的 handler 字典
+    for tool_name, handler in handlers.items():
+        # 如果有 allowed_tools 白名单且当前工具不在白名单内，直接跳过
+        if allowed_tools and tool_name not in allowed_tools:
+            logger.debug(
+                f"[SkillLoader] 工具 '{tool_name}' 不在 allowed-tools 白名单，已过滤"
+            )
+            continue  # 过滤掉不在白名单内的工具
 
-        Skill handler 签名：async (params: dict) -> ToolResult
-        ToolRegistry 期望签名：(args: dict, base_dir: str) -> str
-
-        包装器负责：
-        1. 忽略 base_dir 参数（Skill 自己管理安全边界）
-        2. 同步调用 async handler
-        3. 将 ToolResult 转换为字符串
-        """
-        import asyncio  # 用于在同步函数中运行异步代码
-
-        def wrapper(args: dict, base_dir: str) -> str:
+        # 用闭包捕获 handler 和 base，避免 for 循环变量引用问题（经典 Python 闭包陷阱）
+        def make_isolated_handler(h: Callable, base: str):
             """
-            兼容 ToolRegistry 的包装函数。
-            接收 (args, base_dir)，调用原始 Skill handler，返回字符串结果。
+            创建隔离后的 handler 闭包。
+            为什么用工厂函数？因为 Python 的闭包捕获的是变量引用而非值，
+            如果直接在 for 循环里写 lambda/async def，所有闭包都会引用最后一次循环的变量。
             """
-            # 检查 handler 是否是协程函数（async def）
-            if asyncio.iscoroutinefunction(handler):
-                # 创建新的事件循环来运行异步 handler
-                # 使用 new_event_loop 而不是 get_event_loop，避免嵌套事件循环问题
-                loop = asyncio.new_event_loop()
-                try:
-                    result = loop.run_until_complete(handler(args))
-                finally:
-                    loop.close()
-            else:
-                # 如果是同步函数，直接调用
-                result = handler(args)
+            async def isolated_handler(args: dict, base_dir: str) -> str:
+                """
+                ToolRegistry 兼容的异步 handler。
+                签名 (args: dict, base_dir: str) -> str 与 ToolRegistry.execute() 对齐。
+                忽略 ToolRegistry 传入的 base_dir，使用 Skill 自己的目录路径。
+                """
+                # 注入 _base_dir，让 handler 知道自己的工作目录边界
+                params_with_base = {**args, "_base_dir": base}  # 合并原参数和 _base_dir
 
-            # 将 ToolResult 转换为字符串
-            # ToolResult 有 success 和 data 字段
-            if hasattr(result, 'success') and hasattr(result, 'data'):
-                if result.success:
-                    return str(result.data) if result.data is not None else "执行成功"  # 成功时返回 data 字段
+                # 调用原始 Skill handler（判断是否为异步函数）
+                if asyncio.iscoroutinefunction(h):
+                    result = await h(params_with_base)    # async handler：await 执行
                 else:
-                    # 失败时返回错误信息
-                    error_msg = result.error if result.error else "未知错误"
-                    return f"工具 '{tool_name}' 执行失败: {error_msg}"
-            else:
-                # 如果返回值不是 ToolResult，直接转字符串
-                return str(result)
+                    result = await asyncio.to_thread(h, params_with_base)  # 同步 handler：放入线程池
 
-        return wrapper
+                # 将 ToolResult 转换为字符串（ToolRegistry.execute 期望返回 str）
+                if hasattr(result, 'success') and hasattr(result, 'data'):
+                    # 这是 ToolResult 对象（项目统一的工具返回结构）
+                    if result.success:
+                        return str(result.data) if result.data is not None else "执行成功"
+                    else:
+                        # 失败时返回错误信息
+                        error_msg = result.error if result.error else "未知错误"
+                        return f"工具 '{tool_name}' 执行失败: {error_msg}"
+                elif isinstance(result, dict):
+                    # dict 类型的结果（如 {"output": "..."}），取 output 字段或转字符串
+                    return str(result.get("output", result))
+                else:
+                    # 其他类型直接转字符串
+                    return str(result)
+
+            isolated_handler.__name__ = h.__name__  # 保留原函数名，方便调试和日志
+            return isolated_handler
+
+        isolated[tool_name] = make_isolated_handler(handler, skill_dir)
+    return isolated

@@ -1,27 +1,28 @@
 """
 core/session.py — 会话类
+Upgrade 03 修改：
+  - 新增 to_full_dict()：把包含 messages 的完整状态序列化为 dict，供写盘使用
+  - 新增 from_dict()（类方法）：从 dict 反序列化恢复 Session 实例，供启动时恢复使用
+  - 原有 to_dict() 保留：只返回摘要信息，供列表展示使用
+  - add_tool_result() 适配 Upgrade02 格式：新增 tool_call_id 参数
 职责：管理一次对话的消息历史、元数据和超时状态
-设计原则：Session 持有历史，Agent 只负责单轮处理逻辑
 """
 
-import time   # 获取当前时间戳，用于记录创建时间和最后活跃时间
-from typing import Optional  # Optional[str] 表示"字符串或 None"，用于可选字段
+import time                   # 标准库：获取当前时间戳
+from typing import Optional   # 类型注解：Optional[str] 表示"字符串或 None"
 
 
 class Session:
     """
     一次对话会话。
 
-    核心职责：
-    1. 维护这次对话的完整消息历史（包含 system/user/assistant/tool 四种角色）
-    2. 记录会话元数据（创建时间、最后活跃时间）
-    3. 判断会话是否超时（超过 TTL 时间没有活动）
-    4. 序列化自身状态（供 SessionManager 展示列表）
+    Upgrade 03 变化：
+    - 新增 to_full_dict()：包含 messages，用于 session_store.session_save()
+    - 新增 from_dict()（类方法）：从磁盘数据恢复完整 Session，绕过 __init__ 直接赋值
+    - add_tool_result() 新增 tool_call_id 参数，适配 Upgrade02 的标准 tool role 消息格式
 
-    和 Agent 的分工：
-    - Session 说："这是我们从头到尾的完整聊天记录"
-    - Agent 说："给我当前历史，我处理这一轮，返回回复"
-    Session 把 messages 传给 Agent，Agent 返回结果，Session 追加到自己的 messages。
+    和 Step10 原版的关系：
+    - 只增加了两个方法 + 一个参数，原有逻辑完全不变，对调用方影响极小
     """
 
     def __init__(self, session_id: str, system_prompt: str):
@@ -29,93 +30,140 @@ class Session:
         初始化一个新会话。
 
         参数：
-            session_id:    会话唯一标识，由 SessionManager 生成并传入
-            system_prompt: 这个会话使用的 System Prompt（已包含注入的记忆内容）
+            session_id:    会话唯一标识，由 SessionManager 生成传入
+            system_prompt: 已注入最新记忆的完整 System Prompt
         """
         self.session_id = session_id          # 会话唯一 ID，全生命周期不变
         self.created_at = time.time()         # 创建时间（Unix 时间戳，浮点数）
-        self.last_active_at = time.time()     # 最后活跃时间，每次 add_turn 时更新
+        self.last_active_at = time.time()     # 最后活跃时间，每次追加消息时更新
 
         # 消息历史列表，格式与 LLM API 要求一致：[{"role": ..., "content": ...}]
         # 初始化时把 System Prompt 作为第一条消息插入
-        # 为什么在这里插入？→ 确保每个 Session 都有自己的 System Prompt，互不干扰
         self.messages: list[dict] = [
             {"role": "system", "content": system_prompt}
         ]
 
-        # 会话元数据：可以存任意附加信息（如用户名、语言偏好等）
-        # 目前先留空，Step 12 Gateway 会用到
+        # 会话元数据：存任意附加信息（如用户名、渠道类型、语言偏好等）
         self.metadata: dict = {}
 
-    def add_user_message(self, content: str) -> None:
-        """
-        追加一条用户消息到历史。
-        每次用户发消息时由 main.py（或后续的 Gateway）调用。
-        """
-        self.last_active_at = time.time()  # 更新活跃时间
-        self.messages.append({
-            "role": "user",
-            "content": content,
-        })
+    # ── 消息追加方法 ────────────────────────────────────────────────────────
 
-    def add_assistant_message(self, content: str) -> None:
+    def add_user_message(self, content: str) -> None:
+        """追加一条用户消息到历史，并更新最后活跃时间"""
+        self.last_active_at = time.time()  # 有新消息 = 有活跃，更新时间戳
+        self.messages.append({"role": "user", "content": content})
+
+    def add_assistant_message(self, content) -> None:
         """
         追加一条 Agent 回复到历史。
-        Agent 处理完一轮后，由调用方追加结果。
+
+        Upgrade02 变化：支持传入 dict 格式消息（含 tool_calls 字段）。
+        - 传入 str：构造 {"role": "assistant", "content": str}（兼容旧代码）
+        - 传入 dict：直接追加（新的 function calling 格式，可能含 tool_calls 列表）
         """
         self.last_active_at = time.time()  # 更新活跃时间
-        self.messages.append({
-            "role": "assistant",
-            "content": content,
-        })
+        if isinstance(content, dict):
+            # dict 格式：直接追加（含 tool_calls 等字段），供 LLM 下一轮识别工具调用上下文
+            self.messages.append(content)
+        else:
+            # 字符串格式：兼容旧代码路径
+            self.messages.append({
+                "role": "assistant",
+                "content": content,
+            })
 
-    def add_tool_result(self, content: str) -> None:
+    def add_tool_result(self, tool_call_id: str, content: str) -> None:
         """
-        追加工具执行结果到历史。
-        Agent 内部执行完工具后，把结果也存到 Session 的历史里。
-        为什么需要这个？→ 工具结果也是对话上下文的一部分，下一轮 LLM 需要看到
+        追加工具执行结果到历史（Upgrade02 标准格式）。
+
+        Upgrade02 起，工具结果消息必须包含 tool_call_id：
+        → OpenAI 规定工具结果用 {"role": "tool", "tool_call_id": "...", "content": "..."}
+        → tool_call_id 与 assistant 消息里的 tool_calls[i].id 对应
+        → LLM 通过 tool_call_id 知道这条结果属于哪次工具调用
         """
         self.messages.append({
             "role": "tool",
+            "tool_call_id": tool_call_id,  # 对应 assistant 消息里的 tool_calls[i].id
             "content": content,
         })
 
     def get_messages(self) -> list[dict]:
         """
         返回当前消息历史的副本（浅拷贝）。
-        Agent 需要把完整 messages 发给 LLM，从这里取。
-        返回副本而非原列表：防止外部代码意外修改 Session 内部状态。
+        为什么返回副本？→ 防止外部代码直接修改 Session 内部列表，破坏状态一致性
         """
-        return self.messages.copy()  # copy() 返回浅拷贝，足够防止直接赋值修改
+        return self.messages.copy()
 
     def get_message_count(self) -> int:
-        """返回消息总条数（含 system 消息），方便 SessionManager 展示统计"""
+        """返回消息总条数（含 system 消息），供 list_sessions() 展示"""
         return len(self.messages)
 
     def is_expired(self, ttl_seconds: int = 3600) -> bool:
         """
         判断会话是否已超时。
-
-        参数：
-            ttl_seconds: 超时阈值（秒），默认 3600 秒（1 小时）
-
-        返回：
-            True  → 会话已超时，可以清理
-            False → 会话仍有效
-
-        逻辑：当前时间 - 最后活跃时间 > 阈值 → 超时
+        当前时间 - 最后活跃时间 > ttl_seconds → 超时
+        默认 TTL 1 小时，超时的 Session 在服务启动时会被清理并删除磁盘文件
         """
         return (time.time() - self.last_active_at) > ttl_seconds
 
-    def to_dict(self) -> dict:
+    # ── Upgrade 03 新增：序列化 / 反序列化 ────────────────────────────────
+
+    def to_full_dict(self) -> dict:
         """
-        把会话元数据序列化为 dict，供 SessionManager.list_sessions() 使用。
-        只返回摘要信息，不返回完整 messages（避免数据过大）。
+        把 Session 的完整状态序列化为 dict，用于写盘持久化。
+
+        和 to_dict() 的核心区别：包含完整的 messages 列表。
+        调用方：session_store.session_save(session.to_full_dict())
         """
         return {
-            "session_id": self.session_id,
-            "created_at": self.created_at,
+            "session_id":     self.session_id,
+            "created_at":     self.created_at,
             "last_active_at": self.last_active_at,
-            "message_count": self.get_message_count(),
-            "metadata": self.metadata,
+            "metadata":       self.metadata,
+            "messages":       self.messages,   # 完整消息历史，to_dict() 里没有这个字段
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Session":
+        """
+        从 dict 反序列化恢复 Session 实例（服务重启时由 SessionManager.initialize() 调用）。
+
+        参数：
+            data: session_store.session_load_all() 返回的单个 dict，
+                  格式与 to_full_dict() 的返回值完全一致
+
+        返回：
+            包含完整历史 messages 的 Session 实例
+
+        关键实现细节：
+        - 用 object.__new__(cls) 创建空实例（跳过 __init__）
+        - 为什么不调用 __init__？
+          → __init__ 会把 system_prompt 重新插入 messages 列表，
+            而我们要恢复的是磁盘上保存的原始 messages（已含 system 消息），不能重复插入
+        - object.__new__ 是 Python 所有类的底层对象创建机制，
+          pickle、dataclasses 等标准库在反序列化时也用类似机制
+        """
+        # 创建空实例，跳过 __init__（不执行任何初始化逻辑）
+        instance = object.__new__(cls)
+
+        # 手动逐字段赋值，完整恢复磁盘上保存的状态
+        instance.session_id     = data["session_id"]
+        instance.created_at     = data["created_at"]
+        instance.last_active_at = data["last_active_at"]
+        instance.metadata       = data.get("metadata", {})  # 兼容旧版没有 metadata 字段的文件
+        instance.messages       = data["messages"]           # 恢复完整消息历史
+
+        return instance
+
+    def to_dict(self) -> dict:
+        """
+        返回 Session 摘要信息（不含 messages），供 SessionManager.list_sessions() 展示。
+        与 Step10 原版保持完全一致，外部调用代码无需修改。
+        """
+        return {
+            "session_id":     self.session_id,
+            "created_at":     self.created_at,
+            "last_active_at": self.last_active_at,
+            "message_count":  self.get_message_count(),
+            "metadata":       self.metadata,
         }

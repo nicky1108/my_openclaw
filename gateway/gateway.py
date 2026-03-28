@@ -1,30 +1,50 @@
 """
-gateway/gateway.py — Gateway 消息路由层
+gateway/gateway.py -- Gateway 消息路由层
 Step 12：Gateway 是整个系统的消息枢纽。
+Upgrade 02：新增 stream_message() 方法，支持流式推送（逐 token 通过 WebSocket 发给前端）
+Upgrade 03：新增启动恢复功能，服务启动时从磁盘恢复历史 Session
+Upgrade 06：接入新协议帧 + 审批等待机制
+Upgrade 08：新增独立渠道消息路由 handle_channel_message() + 渠道专属 System Prompt
 
 职责：
-  1. 接收来自各渠道的消息（WebSocket、HTTP，未来可以是 Telegram Bot 等）
+  1. 接收来自各渠道的消息（WebSocket、HTTP，钉钉等外部渠道）
   2. 路由到对应的 Session（根据 session_id 找到正确的 Agent 实例）
   3. 把 Agent 的处理状态和最终回复推送给订阅了该 session 的 WebSocket 客户端
-
-为什么需要 Gateway 层？
-  - 把"消息来源"和"消息处理"解耦：
-    HTTP 请求、WebSocket 消息——来源不同，但处理逻辑相同（都走 Agent）
-  - 统一推送出口：Agent 处理结果只需推送给 Gateway，
-    Gateway 负责转发给所有订阅该 session 的客户端
+  4. Upgrade02：支持流式推送（stream_message），逐 token 通过 WebSocket 实时发送
+  5. Upgrade03：服务启动时调用 session_manager.initialize() 恢复历史 Session
+  6. Upgrade06：接入新协议帧（ReqFrame/ResFrame/EventFrame），实现审批等待机制
+  7. Upgrade08：渠道消息走独立路由路径，注入渠道专属 System Prompt
 """
 
-import asyncio               # Python 异步并发库，用于 asyncio.Lock
+import asyncio               # Python 异步并发库，用于 asyncio.Lock 和 asyncio.Future
 import json                  # 用于把 Python dict 序列化成 JSON 字符串
+import logging               # Upgrade08：日志模块（替代部分 print，输出更规范）
+import os                    # Upgrade05：读取环境变量 OPENCLAW_TOKEN
 from typing import Optional  # Optional[str] = 字符串或 None
+from functools import partial  # Upgrade06：用于偏函数绑定，把 gateway 和 session_id 注入 shell_runner
 
 from fastapi import WebSocket           # FastAPI 的 WebSocket 连接对象
 from core.session_manager import SessionManager  # 会话管理器（Step 10）
+from core.config_loader import get_allowed_origins, load_config  # Upgrade05：读取 CORS 白名单和初始化配置
 from agent import Agent                          # Agent 核心执行循环（Step 06）
 
-# ── 渠道相关 import（Step 15 新增）────────────────────────────────────────────
+# -- 渠道相关 import（Step 15 新增，Upgrade 08 更新）--------------------------
 from channels.base import ChannelAdapter                      # 渠道适配器基类
 from channels.types import IncomingMessage, OutgoingMessage   # 统一消息格式
+
+# -- Upgrade06 新增：新协议帧 import ------------------------------------------
+from gateway.protocol import (
+    ReqFrame, ResFrame, EventFrame,
+    Method, FrameType, parse_frame
+)
+
+logger = logging.getLogger(__name__)     # 当前模块的 logger，方便统一日志管理
+
+# -- Upgrade08 新增：各渠道的 System Prompt 补充片段（渠道专属上下文）-----------
+_CHANNEL_PROMPTS: dict[str, str] = {
+    "dingtalk": "当前对话来自钉钉渠道。请保持回复简洁，避免使用复杂 Markdown 格式（钉钉只支持有限的 Markdown）。",
+    "terminal": "",                      # 终端无需特殊约束
+}
 
 
 class Gateway:
@@ -68,6 +88,334 @@ class Gateway:
         # 每个渠道注册后保存在这里，start_channels() 遍历此字典启动所有渠道
         self._channels: dict[str, ChannelAdapter] = {}
 
+        # Upgrade08 新增：独立渠道适配器字典（handle_channel_message 使用）
+        # 与 _channels 分开，因为 _channels 是旧模式（set_handler/_dispatch），
+        # _channel_adapters 是新模式（on_message 回调 + adapter.send），互不干扰
+        self._channel_adapters: dict[str, ChannelAdapter] = {}
+
+        # Upgrade05：是否已打印过 Token 未设置的警告（只打印一次，避免刷屏）
+        self._token_warning_printed = False
+
+        # ── Upgrade06 新增：审批等待机制相关数据结构 ────────────────────────────
+        # 审批等待表：key = 审批请求 id，value = asyncio.Future（shell_runner 等待用户响应）
+        self._approval_futures: dict[str, asyncio.Future] = {}
+        # 审批会话映射：key = 审批请求 id，value = session_id（知道推给哪个 session 的客户端）
+        self._approval_sessions: dict[str, str] = {}
+
+    # ─── Upgrade07 新增：全局广播 event 帧（用于 Skill 热加载通知等场景）─────
+
+    async def broadcast_event(self, event) -> None:
+        """
+        向所有已连接的 WebSocket 客户端广播 event 帧（跨所有 session）。
+        与 _broadcast(session_id, ...) 不同：这里是全局广播，不限 session。
+        使用场景：Skill 热加载完成后通知所有前端刷新工具列表。
+        """
+        import json  # JSON 序列化（用于把 event 帧转字符串发送）
+        # 调用 event 对象的 to_json() 方法序列化为 JSON 字符串
+        msg = event.to_json()  # EventFrame.to_json() 返回 JSON 字符串
+        dead_connections = []   # 收集发送失败的连接（已断开的客户端）
+        # 遍历所有 session 的所有 WebSocket 连接
+        for session_id, subscribers in list(self._subscribers.items()):
+            for ws in list(subscribers):  # 遍历该 session 的订阅者列表
+                try:
+                    await ws.send_text(msg)  # 向单个 WebSocket 发送文本帧
+                except Exception:
+                    dead_connections.append((session_id, ws))  # 发送失败标记为待清理
+        # 统一清理已断开的连接，避免在遍历中修改列表
+        for session_id, ws in dead_connections:
+            await self.unsubscribe(session_id, ws)  # 调用已有的取消订阅方法清理
+
+    # ─── Upgrade05 新增：认证检查 ────────────────────────────────────────────
+
+    def _check_auth(self, token: str | None, client_host: str | None) -> bool:
+        """
+        检查请求是否通过认证。
+        规则：
+          - localhost / 127.0.0.1 请求：如果环境变量 OPENCLAW_TOKEN 未设置，则免认证（方便本地开发）
+          - 非 localhost 请求：必须携带正确的 Bearer Token，否则拒绝
+          - OPENCLAW_TOKEN 未设置时：不校验 Token（允许所有请求），打印一次 WARNING 提示
+        """
+        required_token = os.getenv("OPENCLAW_TOKEN", "")   # 从环境变量读取期望的 Token
+
+        if not required_token:
+            # OPENCLAW_TOKEN 未配置：打印一次 WARNING，允许所有请求
+            # 这是有意设计：零配置时不强制认证，降低上手门槛；但打印警告提醒用户注意安全
+            if not self._token_warning_printed:
+                print("[gateway] OPENCLAW_TOKEN 未设置，所有请求均被允许（生产环境请设置此变量）")
+                self._token_warning_printed = True  # 标记已打印，后续不再重复
+            return True  # 未配置 Token，直接放行
+
+        is_localhost = client_host in ("127.0.0.1", "localhost", "::1")  # 判断是否来自本地
+
+        # 有 Token 要求：必须携带且匹配
+        if token == required_token:
+            return True   # Token 正确，放行
+
+        print(f"[gateway] Token 校验失败，来自 {client_host} 的请求被拒绝")
+        return False  # Token 错误或缺失，拒绝
+
+    # ─── Upgrade06 新增：WebSocket 消息处理入口 ───────────────────────────────
+
+    async def handle_ws_message(self, session_id: str, raw: str) -> None:
+        """
+        处理 WebSocket 收到的一帧消息。
+        按 method 字段分发到对应的处理函数。
+        解析失败时回一个 res(ok=False) 帧，不抛异常（防止整个 WebSocket 连接断掉）。
+        """
+        # 先检查是否是心跳消息（前端发送 {"type": "ping"}）
+        # 心跳消息没有 method 字段，直接忽略即可
+        try:
+            import json
+            data = json.loads(raw)
+            if data.get("type") == "ping":
+                return  # 心跳消息，直接忽略，不处理
+        except:
+            pass  # JSON 解析失败，继续走正常流程
+
+        frame = parse_frame(raw)  # 把原始字符串解析为 ReqFrame
+
+        if frame is None:
+            # 解析失败：发一个没有 id 的错误响应（id 用 "parse_error" 占位）
+            err = ResFrame(id="parse_error", ok=False, error="invalid frame: not valid JSON or missing method")
+            await self._send_to_session(session_id, err.to_json())
+            return  # 提前返回，不继续处理
+
+        # 按 method 路由到对应的 handler
+        if frame.method == Method.CHAT_SEND:
+            await self._handle_chat_send(session_id, frame)          # 发送聊天消息
+        elif frame.method == Method.SESSION_LIST:
+            await self._handle_session_list(session_id, frame)       # 列出 Session 列表
+        elif frame.method == Method.SESSION_CREATE:
+            await self._handle_session_create(session_id, frame)     # 新建 Session
+        elif frame.method == Method.SYSTEM_ABORT:
+            await self._handle_system_abort(session_id, frame)       # 终止 Agent 执行
+        elif frame.method == Method.APPROVAL_RESPOND:
+            await self._handle_approval_respond(session_id, frame)   # 用户回应审批请求
+        else:
+            # 未知 method：返回错误响应，不让前端无声无息地等待
+            err = ResFrame(id=frame.id, ok=False, error=f"unknown method: {frame.method}")
+            await self._send_to_session(session_id, err.to_json())
+
+    async def _handle_chat_send(self, session_id: str, frame: ReqFrame) -> None:
+        """
+        处理 chat.send 请求：把用户消息交给 Agent 执行，执行结果以 event 帧推送给客户端。
+        注意：立即回一个 res(ok=True) 表示「已收到，正在处理」，Agent 的回复用 event 帧异步推。
+        """
+        message: str = frame.params.get("message", "").strip()  # 取用户消息内容
+        if not message:
+            # 消息为空：直接回 res 错误，不启动 Agent
+            err = ResFrame(id=frame.id, ok=False, error="message is empty")
+            await self._send_to_session(session_id, err.to_json())
+            return
+
+        # 立即回「已收到」的 res，前端可以马上把「发送中...」状态切成「等待回复...」
+        ack = ResFrame(id=frame.id, ok=True, data={"status": "processing"})
+        await self._send_to_session(session_id, ack.to_json())
+
+        # 后台启动 Agent 执行（不 await，否则 WebSocket 的消息循环会被阻塞）
+        asyncio.create_task(
+            self._run_agent(session_id, message)  # 异步执行 Agent，结果通过 event 帧推送
+        )
+
+    async def _handle_session_list(self, session_id: str, frame: ReqFrame) -> None:
+        """
+        处理 session.list 请求：返回所有 Session 列表。
+        """
+        sessions = await self.session_manager.list_sessions()  # 获取所有 Session 信息
+        res = ResFrame(id=frame.id, ok=True, data={"sessions": sessions})
+        await self._send_to_session(session_id, res.to_json())
+
+    async def _handle_session_create(self, session_id: str, frame: ReqFrame) -> None:
+        """
+        处理 session.create 请求：创建新 Session。
+        """
+        new_session_id = frame.params.get("session_id") or str(uuid.uuid4())[:8]  # 生成新 Session ID
+        session = await self.session_manager.get_or_create(new_session_id)  # 创建 Session
+        res = ResFrame(id=frame.id, ok=True, data={"session_id": new_session_id})
+        await self._send_to_session(session_id, res.to_json())
+
+    async def _handle_system_abort(self, session_id: str, frame: ReqFrame) -> None:
+        """
+        处理 system.abort 请求：终止当前 Agent 执行。
+        当前实现：推送一个事件通知前端，实际中止逻辑需配合 Agent 的取消机制。
+        """
+        # 推送中止事件
+        event = EventFrame(
+            event_type=Method.SYSTEM_ABORT,
+            data={"message": "Agent 执行已中止"},
+            session_id=session_id
+        )
+        await self._broadcast(session_id, event.to_dict())  # 用 to_dict()，_broadcast 内部会 json.dumps
+        # 回响应
+        res = ResFrame(id=frame.id, ok=True, data={"status": "aborted"})
+        await self._send_to_session(session_id, res.to_json())
+
+    async def _run_agent(self, session_id: str, message: str) -> None:
+        """
+        异步执行 Agent，把 Agent 的每步输出以 event 帧实时推给前端。
+        在 _handle_chat_send 中通过 asyncio.create_task 后台运行，不阻塞消息循环。
+        """
+        session = await self.session_manager.get_or_create(session_id)  # 获取或创建 Session
+        session.add_user_message(message)                          # 把用户消息加入对话历史
+
+        # 广播用户消息给前端（让 Web UI 显示用户发的内容）
+        await self._broadcast(session_id, {
+            "type": "user_message",
+            "content": message,
+            "session_id": session_id,
+        })
+
+        # 推送「开始处理」事件，让前端显示加载动画
+        thinking_event = EventFrame(
+            event_type=Method.AGENT_THINKING,
+            data={"status": "start"},
+            session_id=session_id
+        )
+        await self._broadcast(session_id, thinking_event.to_dict())  # 用 to_dict()，_broadcast 内部会 json.dumps
+
+        # ── Upgrade06：临时替换 shell_runner 的 handler，注入 gateway 和 session_id ──
+        from tools.shell_runner import execute_shell_handler  # 导入原始 handler
+        # 创建绑定了当前 session_id 和 gateway 的偏函数
+        bound_handler = partial(execute_shell_handler, gateway=self, session_id=session_id)
+        # 临时替换注册表中的 handler（Agent 执行完后会恢复）
+        # ToolRegistry 使用 _tools 存储 handler，不是 _handlers
+        original_handler = self._agent.registry._tools.get("execute_command")
+        # register(name, handler, base_dir, description, parameters)
+        # 注意：description 和 parameters 要用关键字参数传递
+        self._agent.registry.register(
+            name="execute_command",
+            handler=bound_handler,
+            base_dir="",
+            description="执行 shell 命令（支持审批机制）",
+            parameters=[
+                {"name": "command", "type": "string", "description": "要执行的命令"},
+                {"name": "explanation", "type": "string", "description": "命令用途说明（用于审批弹窗）"},
+            ]
+        )
+
+        try:
+            # 执行 Agent 主循环
+            # Agent.run() 接受：messages, on_assistant_message, on_tool_result
+            # 注意：没有 on_tool_call 参数，工具调用事件由 on_tool_result 间接触发
+            reply = await self._agent.run(
+                messages=session.get_messages(),
+                on_assistant_message=lambda msg: None,   # assistant 消息已由 Agent 内部处理
+                on_tool_result=lambda msg: None,         # 工具结果已由 Agent 内部处理
+            )
+
+            session.add_assistant_message(reply)   # 把 Agent 回复加入对话历史
+
+            # 推送最终回复
+            reply_event = EventFrame(
+                event_type=Method.AGENT_REPLY,
+                data={"content": reply},
+                session_id=session_id
+            )
+            await self._broadcast(session_id, reply_event.to_dict())  # 用 to_dict()，_broadcast 内部会 json.dumps
+
+        except Exception as e:
+            # Agent 执行出错：推送错误事件，不让前端无声无息地等待
+            error_event = EventFrame(
+                event_type="agent.error",
+                data={"message": str(e)},
+                session_id=session_id
+            )
+            await self._broadcast(session_id, error_event.to_dict())  # 用 to_dict()，_broadcast 内部会 json.dumps
+        finally:
+            # 恢复原始 handler
+            # ToolRegistry 使用 _tools 存储 handler，不是 _handlers
+            if original_handler:
+                self._agent.registry._tools["execute_command"] = original_handler
+
+    # ─── Upgrade06 新增：审批请求和响应处理 ────────────────────────────────────
+
+    async def request_approval(self, session_id: str, command: str, explanation: str) -> bool:
+        """
+        向前端推送审批请求事件，然后挂起等待用户响应。
+        - 由 shell_runner.py 调用：遇到不在白名单的命令时调用此方法
+        - 内部创建一个 asyncio.Future，等用户点「允许/拒绝」后 Future 被 set_result
+        - 超时 60 秒后自动返回 False（视为拒绝），防止 Agent 永远挂起
+
+        返回 True 表示用户允许，False 表示用户拒绝或超时。
+        """
+        import uuid
+        approval_id = str(uuid.uuid4())  # 生成唯一审批 ID，用于前端弹窗和响应配对
+
+        # 创建 Future：shell_runner 在这里 await，等待前端用户点击
+        loop = asyncio.get_event_loop()
+        future: asyncio.Future = loop.create_future()  # 创建空的 Future，稍后 set_result
+
+        # 把 Future 和 session 信息注册到等待表
+        self._approval_futures[approval_id] = future    # 保存 Future，等响应时用
+        self._approval_sessions[approval_id] = session_id  # 记录归属 Session
+
+        # 向前端推送审批请求 event 帧
+        approval_event = EventFrame(
+            event_type=Method.APPROVAL_REQUEST,
+            data={
+                "approval_id": approval_id,   # 前端响应时要带上这个 id
+                "command": command,           # 要执行的命令（显示在弹窗里）
+                "explanation": explanation,   # 命令用途说明
+            },
+            session_id=session_id
+        )
+        await self._broadcast(session_id, approval_event.to_dict())  # 用 to_dict()，_broadcast 内部会 json.dumps
+
+        try:
+            # await 等待 Future 被 set_result（最多等 60 秒）
+            result = await asyncio.wait_for(future, timeout=60.0)
+            return result  # True = 允许，False = 拒绝
+        except asyncio.TimeoutError:
+            # 60 秒内用户没有响应：视为拒绝，防止 Agent 永远挂起
+            print(f"[gateway] 审批请求 {approval_id} 超时（60s），自动拒绝")
+            return False
+        finally:
+            # 无论结果如何，清理等待表（避免内存泄漏）
+            self._approval_futures.pop(approval_id, None)
+            self._approval_sessions.pop(approval_id, None)
+
+    async def _handle_approval_respond(self, session_id: str, frame: ReqFrame) -> None:
+        """
+        处理前端发来的 approval.respond 帧（用户点了「允许」或「拒绝」）。
+        把用户的选择写入对应 Future，解除 request_approval 的挂起状态。
+        """
+        approval_id: str = frame.params.get("approval_id", "")   # 取审批 ID
+        approved: bool = frame.params.get("approved", False)      # 取用户选择
+
+        future = self._approval_futures.get(approval_id)          # 找到对应的 Future
+        if future is None:
+            # 找不到：可能已超时或已响应，回一个错误告知前端
+            err = ResFrame(id=frame.id, ok=False, error=f"approval_id {approval_id} not found or already responded")
+            await self._send_to_session(session_id, err.to_json())
+            return
+
+        if not future.done():
+            future.set_result(approved)  # 设置 Future 结果，唤醒等待的 request_approval
+
+        # 回一个 res 告知前端「已收到你的选择」
+        ok_res = ResFrame(id=frame.id, ok=True, data={"approval_id": approval_id, "approved": approved})
+        await self._send_to_session(session_id, ok_res.to_json())
+
+    async def _send_to_session(self, session_id: str, message: str) -> None:
+        """
+        向指定 session 的所有订阅者发送消息（字符串格式）。
+        与 _broadcast 的区别：_broadcast 接收 dict，此方法接收已序列化的 JSON 字符串。
+        """
+        subscribers = self._subscribers.get(session_id, [])
+        if not subscribers:
+            return  # 没有订阅者，直接返回
+
+        dead_connections = []
+        for ws in subscribers:
+            try:
+                await ws.send_text(message)  # 发送文本帧
+            except Exception:
+                dead_connections.append(ws)  # 标记为待清理
+
+        # 清理断开的连接
+        for ws in dead_connections:
+            await self.unsubscribe(session_id, ws)
+
     # ─── 核心：发消息给 Agent ──────────────────────────────────────────────
 
     async def send_message(
@@ -75,6 +423,8 @@ class Gateway:
         session_id: str,
         user_input: str,
         source: str = "http",  # 消息来源标识，仅用于调试日志
+        token: str | None = None,        # Upgrade05：认证 Token（HTTP 方式传入）
+        client_host: str = "127.0.0.1",  # Upgrade05：客户端 IP，用于认证判断
     ) -> str:
         """
         接收用户消息，交给对应 Session 的 Agent 处理，返回最终回复。
@@ -88,8 +438,13 @@ class Gateway:
         返回：
             str：Agent 的最终文字回复
         """
+        # Upgrade05：认证检查，Token 校验失败时直接返回错误
+        if not self._check_auth(token, client_host):
+            return "[认证失败] Token 校验未通过，请检查 OPENCLAW_TOKEN 配置"
+
         # 根据 session_id 获取已有 Session，若不存在则自动创建
-        session = self.session_manager.get_or_create(session_id)
+        # Upgrade03：get_or_create 改为 async，需要 await
+        session = await self.session_manager.get_or_create(session_id)
 
         # 向所有订阅者广播"正在处理"状态，让 WebSocket 客户端及时知道消息已收到
         # 为什么广播 status？→ Agent 处理可能花几秒甚至更长时间，
@@ -102,8 +457,16 @@ class Gateway:
         })
 
         try:
+            # ── Upgrade04 新增：相关性记忆注入 ──────────────────────────────────────
+            # 在用户消息加入历史之前，先根据用户消息内容更新 System Prompt 里的相关记忆块
+            # 为什么在 add_user_message 之前？→ 注入的是 system 消息（messages[0]），
+            # 与追加用户消息（append messages[-1]）不冲突，顺序不影响结果
+            self.session_manager.inject_relevant_memory(session, user_input)  # Upgrade04：相关性记忆注入
+
             # 把用户消息追加到 Session 历史（同时更新 Session 的 last_active_at）
             session.add_user_message(user_input)
+            # Upgrade03 新增：用户消息立即写盘，防止服务崩溃丢失
+            await self.session_manager.flush_session(session)
 
             # 向所有订阅者广播用户的原始消息，让多窗口能看到自己发的内容
             await self._broadcast(session_id, {
@@ -120,10 +483,38 @@ class Gateway:
             # on_assistant_message：每当 LLM 返回内容（含中间工具调用轮次）时，写入 Session
             # on_tool_result：每当工具执行完毕时，把结果写入 Session
             # 为什么用回调？→ Agent 不依赖 Session（解耦）；中间消息实时写入，崩溃时不丢数据
-            reply = self._agent.run(
+            # Upgrade 01：agent.run() 改为 async def，需要 await 调用
+            # Upgrade 03：回调函数改为 async，支持写盘操作
+            async def on_assistant_message(msg):
+                """
+                Assistant 回复生成后的回调。
+                Upgrade03 改为 async：追加消息后立即写盘，防止 LLM 生成中途崩溃丢消息。
+                """
+                if isinstance(msg, dict) and msg.get("content"):
+                    session.add_assistant_message(msg)   # 追加文字回复到 Session 历史
+                # 如果有 tool_calls，assistant 消息里的 tool_calls 也要存入 messages
+                # （tool_calls 字段直接存在 messages 列表里，供下一轮 LLM 读取）
+                if isinstance(msg, dict) and msg.get("tool_calls"):
+                    # assistant 消息已由 agent.py 追加到内部 current_messages，这里同步到 Session
+                    session.messages.append(msg)
+                await self.session_manager.flush_session(session)   # Upgrade03 新增：assistant 消息写盘
+
+            async def on_tool_result(msg):
+                """
+                工具执行完成后的回调。
+                Upgrade03 改为 async：追加工具结果后立即写盘，防止工具执行中途崩溃丢结果。
+                """
+                if isinstance(msg, dict) and msg.get("content"):
+                    session.add_tool_result(
+                        tool_call_id=msg.get("tool_call_id", ""),  # 对应 assistant 消息里的 tool_calls[i].id
+                        content=msg.get("content", ""),            # 工具执行结果字符串
+                    )
+                await self.session_manager.flush_session(session)   # Upgrade03 新增：工具结果写盘
+
+            reply = await self._agent.run(
                 messages=messages,
-                on_assistant_message=session.add_assistant_message,
-                on_tool_result=session.add_tool_result,
+                on_assistant_message=on_assistant_message,
+                on_tool_result=on_tool_result,
             )
 
             # 向所有订阅者广播 Agent 的最终回复
@@ -132,6 +523,36 @@ class Gateway:
                 "content": reply,          # Agent 回复的文字内容
                 "session_id": session_id,  # 回显 session_id，方便客户端匹配
             })
+
+            # ── Upgrade04 新增：自动 flush 检查 ─────────────────────────────────────
+            # 每轮完成后检查 Session 的总 token 数，超出阈值时自动触发记忆整理
+            FLUSH_THRESHOLD = 60000  # token 数阈值，超过此值触发 flush（约 60K tokens）
+
+            try:
+                import tiktoken
+                enc = tiktoken.get_encoding("cl100k_base")
+                # 计算所有消息的总 token 数（把所有消息 content 拼接后计算）
+                all_content = " ".join(
+                    msg.get("content", "") or ""
+                    for msg in session.get_messages()
+                )
+                total_tokens = len(enc.encode(all_content))
+
+                if total_tokens >= FLUSH_THRESHOLD:
+                    print(f"[Gateway] 触发自动记忆 flush，当前 token 数：{total_tokens}")
+                    # 调用 memory_flush_recent：用当前完整对话历史让 LLM 总结并写入记忆
+                    from core.memory_store import memory_flush_recent
+                    written = await memory_flush_recent(session.get_messages(), self._agent._llm_client)
+
+                    if written:
+                        # flush 成功后做 compaction：只保留最近 20 条消息，释放 token 空间
+                        # 保留 messages[0]（system 消息）和最后 20 条对话（messages[-20:]）
+                        session.messages = session.messages[:1] + session.messages[-20:]
+                        await self.session_manager.flush_session(session)  # compaction 后立即写盘
+                        print(f"[Gateway] compaction 完成，消息截断至 {len(session.messages)} 条")
+
+            except ImportError:
+                pass  # tiktoken 未安装时跳过 flush 检查，不影响主流程
 
             return reply  # 返回给调用方（HTTP 接口需要把 reply 写入响应体）
 
@@ -143,6 +564,108 @@ class Gateway:
                 "message": error_msg,   # 错误描述文字
             })
             raise  # 重新抛出，让上层（HTTP 路由函数）处理（返回 500 状态码）
+
+    # ─── Upgrade02 新增：流式消息处理 ─────────────────────────────────────────
+
+    async def stream_message(
+        self,
+        session_id: str,
+        user_input: str,
+        websocket: WebSocket,
+        source: str = "websocket",
+        token: str | None = None,        # Upgrade05：认证 Token（WebSocket 方式传入）
+        client_host: str = "127.0.0.1",  # Upgrade05：客户端 IP
+    ) -> None:
+        """
+        Upgrade02 新增：流式处理用户消息，逐 token 通过 WebSocket 推送给前端。
+
+        和 send_message 的区别：
+        - send_message 是非流式的：等 Agent 完成后一次性返回/广播完整回复
+        - stream_message 是流式的：调用 agent.stream_turn()，逐 token yield 并实时推送
+
+        为什么 stream_message 直接发给单个 websocket 而不是广播？
+        -> 流式推送是针对发起请求的 WebSocket 连接的，逐 token 发送；
+           广播给所有订阅者不合适（其他订阅者可能不需要每个 token）。
+
+        参数：
+            session_id: 目标会话 ID
+            user_input: 用户输入的消息文本
+            websocket:  发起请求的 WebSocket 连接（流式推送的目标）
+            source:     消息来源标识（默认 "websocket"）
+        """
+        # Upgrade05：认证检查，Token 校验失败时关闭 WebSocket 连接
+        if not self._check_auth(token, client_host):
+            await websocket.send_json({"type": "error", "message": "认证失败：Token 校验未通过"})
+            return  # 提前返回，不进入消息处理逻辑
+
+        # 获取或创建 Session
+        # Upgrade03：get_or_create 改为 async，需要 await
+        session = await self.session_manager.get_or_create(session_id)
+
+        try:
+            # 追加用户消息到 Session 历史
+            session.add_user_message(user_input)
+            # Upgrade03 新增：用户消息立即写盘
+            await self.session_manager.flush_session(session)
+
+            # 向所有订阅者广播用户消息（让多窗口同步看到）
+            await self._broadcast(session_id, {
+                "type": "user_message",    # 消息类型：用户消息
+                "content": user_input,     # 用户发送的原始内容
+                "session_id": session_id,  # 回显 session_id
+                "source": source,          # 来源标识
+            })
+
+            # 取 Session 的完整消息历史
+            messages = session.get_messages()
+
+            # 调用 Agent 的流式方法，逐 token yield
+            async for event in self._agent.stream_turn(messages):
+                if event["type"] == "text_delta":
+                    # 每个文字 token 单独推送一次 WebSocket 消息
+                    # 前端收到后追加到聊天框，实现逐字显示效果
+                    await websocket.send_json({
+                        "type": "text_delta",
+                        "delta": event["delta"],
+                    })
+                elif event["type"] == "tool_start":
+                    # 工具开始执行：通知前端显示 loading 状态
+                    await websocket.send_json({
+                        "type": "tool_start",
+                        "tool_name": event["tool_name"],
+                    })
+                elif event["type"] == "tool_end":
+                    # 工具执行完成：通知前端隐藏 loading
+                    await websocket.send_json({
+                        "type": "tool_end",
+                        "tool_name": event["tool_name"],
+                        "result": event["result"],
+                    })
+                elif event["type"] == "done":
+                    # 本轮全部完成：通知前端"回复结束"
+                    await websocket.send_json({"type": "done"})
+
+            # 流式完成后，把最终的消息列表同步回 Session
+            # 为什么要这么做？-> stream_turn() 内部修改了传入的 messages 列表
+            # （追加了 assistant 消息和 tool 结果），Session 需要保存这些变化
+            # messages 是 session.get_messages() 的浅拷贝，stream_turn 往里追加了新消息
+            # 需要把这些新消息同步到 session 里
+            current_count = session.get_message_count()   # Session 当前消息数
+            new_messages = messages[current_count:]       # 取出 stream_turn 追加的新消息
+            for msg in new_messages:
+                # 按 role 调用 Session 对应的 add 方法
+                if msg.get("role") == "assistant":
+                    session.add_assistant_message(msg)     # 追加 assistant 消息（含 tool_calls）
+                elif msg.get("role") == "tool":
+                    session.add_tool_result(msg)           # 追加 tool 结果消息
+
+        except Exception as e:
+            # 出错时发送错误信息给当前 WebSocket
+            error_msg = f"处理失败: {str(e)}"
+            await websocket.send_json({
+                "type": "error",
+                "message": error_msg,
+            })
 
     # ─── 订阅管理 ──────────────────────────────────────────────────────────
 
@@ -222,7 +745,130 @@ class Gateway:
         for ws in dead_connections:
             await self.unsubscribe(session_id, ws)
 
-    # ── 渠道管理方法（Step 15 新增）─────────────────────────────────────────────
+    # -- Upgrade08 新增：渠道管理方法（独立路由模式）------------------------------
+
+    def register_channel_adapter(self, channel_id: str, adapter: ChannelAdapter) -> None:
+        """
+        注册渠道 Adapter（Upgrade08 新模式），channel_id 通常就是 adapter.CHANNEL_TYPE。
+        与旧的 register_channel() 的区别：不使用 set_handler/_dispatch 模式，
+        而是通过 handle_channel_message() + adapter.send() 实现双向通信。
+        """
+        self._channel_adapters[channel_id] = adapter  # 存入独立渠道字典
+        logger.info(f"[Gateway] 注册渠道（新模式）：{channel_id}")
+
+    async def _agent_runner(
+        self,
+        session_key: str,
+        user_message: str,
+        extra_system_prompt: str = "",
+    ) -> str:
+        """
+        简化的 Agent 执行方法（供 handle_channel_message 调用）。
+        与 send_message 的区别：
+          - 不广播 WebSocket 事件（渠道消息不走 WebSocket）
+          - 支持注入额外的 System Prompt（渠道专属提示词）
+          - 更轻量，只关心"用户消息进、Agent 回复出"
+        """
+        session = await self.session_manager.get_or_create(session_key)  # 获取或创建 Session
+
+        # 如果有渠道专属 System Prompt，追加到 Session 的 system 消息中
+        if extra_system_prompt:
+            messages = session.get_messages()       # 获取完整消息历史
+            if messages and messages[0].get("role") == "system":
+                # 在已有 system prompt 后追加渠道专属内容（用换行隔开）
+                original_prompt = messages[0]["content"]
+                if extra_system_prompt not in original_prompt:
+                    # 避免重复追加（多轮对话中 system prompt 只需注入一次）
+                    messages[0]["content"] = original_prompt + "\n\n" + extra_system_prompt
+
+        # 注入相关记忆（与 send_message 一致的逻辑）
+        self.session_manager.inject_relevant_memory(session, user_message)
+
+        # 把用户消息追加到 Session 历史
+        session.add_user_message(user_message)
+        await self.session_manager.flush_session(session)  # 用户消息立即写盘
+
+        # 取完整消息历史，调用 Agent 处理
+        messages = session.get_messages()
+
+        # 定义回调函数（写入 Session 并持久化）
+        async def on_assistant_message(msg):
+            """assistant 消息生成后的回调：写入 Session 并持久化。"""
+            if isinstance(msg, dict) and msg.get("content"):
+                session.add_assistant_message(msg)
+            if isinstance(msg, dict) and msg.get("tool_calls"):
+                session.messages.append(msg)
+            await self.session_manager.flush_session(session)
+
+        async def on_tool_result(msg):
+            """工具执行完成后的回调：写入 Session 并持久化。"""
+            if isinstance(msg, dict) and msg.get("content"):
+                session.add_tool_result(
+                    tool_call_id=msg.get("tool_call_id", ""),
+                    content=msg.get("content", ""),
+                )
+            await self.session_manager.flush_session(session)
+
+        reply = await self._agent.run(
+            messages=messages,
+            on_assistant_message=on_assistant_message,
+            on_tool_result=on_tool_result,
+        )
+
+        return reply                               # 返回 Agent 的文本回复
+
+    async def handle_channel_message(self, message: IncomingMessage) -> None:
+        """
+        处理来自渠道的入站消息（独立路由路径）。
+        与 WebSocket 消息走完全独立的路径：
+          - 会话隔离：用 f"{channel_id}:{user_id}" 作为 session_key，与浏览器会话分开
+          - 渠道专属 System Prompt：在 Agent 运行前注入渠道上下文
+          - 回复通过 channel Adapter.send() 发出，不走 WebSocket
+
+        独立路由的好处：
+          1. 钉钉会话和浏览器会话不会互相污染（各自有独立的对话历史）
+          2. 渠道特定的提示词（如「回复简洁」）只影响该渠道，不影响浏览器对话
+          3. 未来给渠道做限流、鉴权、消息队列都可以在这里加，不影响 WebSocket 路径
+        """
+        channel_id = message.channel_id            # 渠道标识（如 "dingtalk"）
+        # 渠道会话 key：channel_id + user_id，保证钉钉 A 用户和浏览器 A 用户是不同会话
+        session_key = f"{channel_id}:{message.user_id}"
+
+        # 获取该渠道的专属 System Prompt（空字符串表示不追加）
+        channel_prompt = _CHANNEL_PROMPTS.get(channel_id, "")
+
+        # 找到对应的 Adapter（用于发送回复）
+        adapter = self._channel_adapters.get(channel_id)
+        if not adapter:
+            logger.warning(f"[Gateway] 找不到 channel_id={channel_id} 的 Adapter，消息丢弃")
+            return                                 # 没有注册的 Adapter，丢弃消息
+
+        try:
+            # 调用 Agent 处理（注入渠道 prompt）
+            reply = await self._agent_runner(
+                session_key=session_key,
+                user_message=message.text,
+                extra_system_prompt=channel_prompt,
+            )
+            # 将回复发回渠道
+            out_msg = OutgoingMessage(
+                channel_id=channel_id,
+                user_id=message.user_id,
+                text=reply,
+                message_type="text",               # 默认纯文本（后续可根据内容自动判断）
+            )
+            await adapter.send(out_msg)            # 通过 Adapter 发送到渠道
+        except Exception as e:
+            logger.error(f"[Gateway] 处理渠道消息失败：{e}", exc_info=True)
+            # 发送友好的错误提示，不让用户看到空白回复
+            error_msg = OutgoingMessage(
+                channel_id=channel_id,
+                user_id=message.user_id,
+                text="抱歉，处理您的请求时出现了问题，请稍后再试。",
+            )
+            await adapter.send(error_msg)          # 发送错误提示到渠道
+
+    # -- 渠道管理方法（Step 15 旧模式，保留兼容）----------------------------------
 
     def register_channel(self, adapter: ChannelAdapter) -> None:
         """

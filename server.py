@@ -1,517 +1,603 @@
 """
-server.py — HTTP + WebSocket Server（Agent 服务化）
-Step 12：在 Step 11 的 HTTP Server 基础上：
-  1. 引入 Gateway 消息路由层
-  2. 添加 WebSocket 实时通信端点 /ws/{session_id}
-  3. HTTP /chat 接口改走 Gateway（向前兼容，接口签名不变）
+server.py -- Web 服务入口
+Upgrade 03：支持 Session 持久化，服务启动时自动恢复历史 Session
+Upgrade 05：CORS 白名单配置化 + Token 认证 + trust_command 工具注册
+Upgrade 07：Skill 多目录加载 + 工具隔离 + 文件监听热加载 + 斜杠命令
+Upgrade 08：Adapter 自动注册 + 渠道配置热重载 + 管理接口
+Upgrade 09：CSP 安全头 + 静态文件路径安全检查
 """
 
-import os                      # 获取环境变量（LLM API Key）
+import os                                  # 文件路径操作（拼接 Skill 目录、展开 ~）
+import asyncio                             # 异步事件循环（获取 loop 传给 SkillWatcher）
+import signal                              # Upgrade08：SIGHUP 信号处理（热重载渠道配置）
+import logging                             # 标准日志模块（替代部分 print 输出）
+import mimetypes                           # Upgrade09：自动推断文件 MIME 类型
+from pathlib import Path                   # 路径对象（比 os.path 更方便的路径操作）
+from contextlib import asynccontextmanager  # 异步上下文管理器（FastAPI lifespan 需要）
 
-# 加载 .env 文件中的环境变量（必须在其他导入之前加载）
+# 加载环境变量（必须在其他模块导入之前，确保 OPENAI_API_KEY 等变量已可用）
 from dotenv import load_dotenv
 load_dotenv()
-import asyncio                 # Python 异步库，用于后台定时任务
-from contextlib import asynccontextmanager  # FastAPI lifespan 生命周期管理
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-# FastAPI：核心应用类
-# HTTPException：抛出 HTTP 错误（404、500 等）
-# WebSocket：WebSocket 连接对象
-# WebSocketDisconnect：客户端断开 WebSocket 时抛出的异常
-from fastapi.staticfiles import StaticFiles    # 静态文件目录挂载
-from fastapi.responses import JSONResponse, FileResponse  # 返回 JSON 响应、直接返回文件
-from pydantic import BaseModel              # 定义请求/响应数据结构，自动校验
-from typing import Optional                 # Optional[str] = 字符串或 None
+# FastAPI 核心组件
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request, HTTPException  # Upgrade05：Request 用于获取客户端 IP；Upgrade09：HTTPException 用于路径安全
+from fastapi.middleware.cors import CORSMiddleware  # CORS 中间件（跨域请求支持）
+from fastapi.staticfiles import StaticFiles          # 静态文件服务
+from fastapi.responses import FileResponse           # 文件响应（返回 index.html）
 
-# ── 导入项目内部模块 ─────────────────────────────────────────────────────
-from core.tool_registry import ToolRegistry        # 工具注册表（Step 03）
-from core.llm_client import LLMClient              # LLM 客户端（Step 04）
-from core.tool_parser import ToolParser            # 工具调用解析器（Step 05）
-from core.session_manager import SessionManager    # 会话管理器（Step 10）
-from agent import Agent                            # Agent 核心执行循环（Step 06）
-from gateway.gateway import Gateway                # Gateway 消息路由层（Step 12，新增）
-from skills.skill_loader import SkillLoader   # Skill 插件加载器（Step 14 新增）
+# Upgrade09：安全响应头中间件
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request as StarletteRequest
+from starlette.responses import Response as StarletteResponse
 
-# ── 渠道加载（Step 16 新增）──────────────────────────────────────────────────
-from channels.config import ChannelRegistry, load_channel_configs  # 注册中心 + YAML 加载函数
-import channels.dingtalk  # noqa: F401  # 导入 dingtalk 模块，触发 @ChannelRegistry.register 装饰器，完成注册
-# 说明：如果后续新增渠道（如 telegram.py），在这里追加 import channels.telegram 即可
+# 核心模块
+from core.tool_registry import ToolRegistry          # 工具注册表（管理所有工具的 handler）
+from core.llm_client import LLMClient                # LLM 客户端（调用大模型 API）
+from core.tool_parser import ToolParser              # 工具调用解析器
+from core.prompt_builder import PromptBuilder        # 构建 OpenAI function calling 的 tools 参数
+from core.session_manager import SessionManager      # 会话管理器（Session 持久化）
+from core.config_loader import load_config, get_allowed_origins  # Upgrade05：配置加载器
+from core.skill_watcher import SkillWatcher          # Upgrade07：Skill 文件监听器（热加载）
+from agent import Agent                              # Agent 核心执行循环
+from gateway.gateway import Gateway                  # Gateway 消息路由层
+from gateway.protocol import EventFrame              # Upgrade07：event 帧（推送热加载通知）
 
-# 引入所有工具 handler（与 main.py 保持一致）
-from tools.echo import echo_handler
-from tools.file_reader import read_file_handler
-from tools.file_writer import write_file_handler
-from tools.shell_runner import run_shell_handler
-from tools.memory import memory_write_handler, memory_search_handler
+# Upgrade08：渠道自动注册 + 配置加载
+from channels.config import auto_register_adapters, load_channel_configs, ChannelRegistry
 
+# Upgrade07：Skill 加载器（多目录 + 工具隔离）
+from skills.skill_loader import SkillLoader
 
-# ── 配置常量 ─────────────────────────────────────────────────────────────
+# 工具 handler（内置工具）
+from tools.echo import echo_handler                  # echo 回显工具
+from tools.file_reader import read_file_handler      # 文件读取工具
+from tools.file_writer import write_file_handler     # 文件写入工具
+from tools.shell_runner import run_shell_handler, trust_command_handler  # Shell 执行 + 信任命令
+from tools.memory import handle_memory_write, handle_memory_search  # 长期记忆读写
 
-# 项目根目录（以 server.py 所在位置为基准，作为文件工具和 shell 工具的安全边界）
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# 项目根目录绝对路径（作为文件工具和 shell 工具的安全边界）
+BASE_DIR = Path(__file__).parent
 
-# 定时清理超时会话的间隔（秒），600 = 10 分钟
-CLEANUP_INTERVAL_SECONDS = 600
-
-
-# ── 请求 / 响应数据模型（Pydantic）─────────────────────────────────────────
-# Pydantic BaseModel 自动校验请求参数、生成 API 文档，无需手写校验代码
-
-class ChatRequest(BaseModel):
-    """POST /chat 的请求体"""
-    message: str                        # 用户发送的消息内容，必填
-    session_id: Optional[str] = None    # 指定会话 ID；不传则创建新会话
+# Upgrade09：静态文件目录路径（用于路径安全检查）
+STATIC_DIR = os.path.join(BASE_DIR, "static")
 
 
-class ChatResponse(BaseModel):
-    """POST /chat 的响应体"""
-    session_id: str       # 本次对话所属的会话 ID（新建或已有）
-    reply: str            # Agent 的最终文字回复
-    message_count: int    # 本次回复后，该会话的消息总条数（含 system 消息）
-
-
-class SessionInfo(BaseModel):
-    """会话摘要信息（用于 GET /sessions 系列接口）"""
-    session_id: str        # 会话唯一 ID
-    created_at: float      # 创建时间（Unix 时间戳）
-    last_active_at: float  # 最后活跃时间（Unix 时间戳）
-    message_count: int     # 当前消息总条数
-
-
-# ── 全局模块初始化 ──────────────────────────────────────────────────────────
-# 这些对象在服务启动时创建一次，所有请求共享（避免每次请求重复初始化）
-
-def _build_registry(skill_loader: Optional[SkillLoader] = None) -> ToolRegistry:
+def is_within_dir(base_dir: str, target_path: str) -> bool:
     """
-    创建并注册所有工具，返回 ToolRegistry 实例。
-    新增：接受 skill_loader 参数，把 Skill 插件的工具一并注册进来。
-    """
-    registry = ToolRegistry()
-    # ── 内置工具注册（与之前版本一致）──────────────────────────────────────
-    registry.register("echo", echo_handler, base_dir="")                       # echo 工具：无需 base_dir
-    registry.register("read_file", read_file_handler, base_dir=BASE_DIR)       # 文件读取：受 base_dir 限制
-    registry.register("write_file", write_file_handler, base_dir=BASE_DIR)     # 文件写入：受 base_dir 限制
-    registry.register("run_shell", run_shell_handler, base_dir=BASE_DIR)       # Shell 执行：受 base_dir 限制
-    registry.register("memory_write", memory_write_handler, base_dir="")       # 记忆写入：固定路径，无需 base_dir
-    registry.register("memory_search", memory_search_handler, base_dir="")     # 记忆搜索：固定路径，无需 base_dir
+    检查 target_path 是否在 base_dir 目录内。
+    防止路径遍历攻击（如 ../../etc/passwd）。
 
-    # ── Skill 插件工具注册（新增）──────────────────────────────────────────
-    if skill_loader:
-        for tool_name, handler in skill_loader.get_handlers().items():
-            # Skill 工具不需要 base_dir 限制（Skill 自己管理安全边界）
-            registry.register(tool_name, handler, base_dir="")
-            print(f"[server] 注册 Skill 工具: {tool_name}")
+    原理：用 os.path.realpath 解析所有符号链接和 ../，
+    然后检查解析后的路径是否以 base_dir 的真实路径开头。
+    """
+    # 获取 base_dir 的真实绝对路径（解析所有 ../、软链接）
+    real_base = os.path.realpath(base_dir)
+    # 获取 target_path 的真实绝对路径
+    real_target = os.path.realpath(target_path)
+    # startswith 检查：target 必须在 base 目录内
+    return real_target.startswith(real_base + os.sep) or real_target == real_base
+
+# 日志配置（Upgrade07 统一用 logging 替代部分 print）
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+
+# ── Skill 目录配置（多目录，按优先级从高到低）────────────────────────────────
+_WORKSPACE_SKILLS_DIR = os.path.join(os.path.dirname(__file__), "skills")  # workspace 级（最高优先级）
+_USER_SKILLS_DIR = os.path.expanduser("~/.my_openclaw/skills")             # user 级（次优先级）
+
+# 确保 user 级目录存在（首次运行自动创建，不影响已有目录）
+os.makedirs(_USER_SKILLS_DIR, exist_ok=True)
+
+# 多目录初始化 SkillLoader：优先级顺序 [workspace, user]
+# workspace 级（项目内 skills/）覆盖 user 级（~/.my_openclaw/skills/），方便项目定制
+skill_loader = SkillLoader(skills_dirs=[_WORKSPACE_SKILLS_DIR, _USER_SKILLS_DIR])
+
+
+def build_registry() -> ToolRegistry:
+    """创建并注册所有内置工具，返回 ToolRegistry 实例"""
+    registry = ToolRegistry()  # 创建空的工具注册表
+
+    # echo 工具：将输入原样返回，用于测试 Agent 工具调用链路
+    registry.register(
+        "echo", echo_handler, base_dir="",
+        description="将输入原样返回，用于测试",
+        parameters=[{"name": "message", "type": "string", "description": "要回显的文字", "required": True}],
+    )
+
+    # read_file 工具：读取项目内的文件内容（受 BASE_DIR 安全边界限制）
+    registry.register(
+        "read_file", read_file_handler, base_dir=BASE_DIR,
+        description="读取项目内的文件内容",
+        parameters=[{"name": "path", "type": "string", "description": "文件路径", "required": True}],
+    )
+
+    # write_file 工具：向文件写入内容（覆盖写，受 BASE_DIR 安全边界限制）
+    registry.register(
+        "write_file", write_file_handler, base_dir=BASE_DIR,
+        description="向文件写入内容（覆盖写）",
+        parameters=[
+            {"name": "path", "type": "string", "description": "文件路径", "required": True},
+            {"name": "content", "type": "string", "description": "要写入的内容", "required": True},
+        ],
+    )
+
+    # run_shell 工具：执行 shell 命令（仅限白名单命令，防止命令注入）
+    registry.register(
+        "run_shell", run_shell_handler, base_dir=BASE_DIR,
+        description="执行 shell 命令（仅限白名单命令）",
+        parameters=[
+            {"name": "command", "type": "string", "description": "命令字符串", "required": True},
+            {"name": "cwd", "type": "string", "description": "工作目录（可选）", "required": False},
+        ],
+    )
+
+    # memory_write 工具：把重要信息写入长期记忆
+    registry.register(
+        "memory_write", handle_memory_write, base_dir="",
+        description="把重要信息写入长期记忆，下次对话时还能找到。",
+        parameters=[
+            {"name": "content", "type": "string", "description": "要记录的内容", "required": True},
+            {"name": "category", "type": "string", "description": "分类：user_preference / project_info / decision / general", "required": False},
+        ],
+    )
+
+    # memory_search 工具：在长期记忆中搜索相关信息
+    registry.register(
+        "memory_search", handle_memory_search, base_dir="",
+        description="在长期记忆中搜索相关信息，用关键词匹配。",
+        parameters=[
+            {"name": "query", "type": "string", "description": "搜索关键词", "required": True},
+            {"name": "limit", "type": "integer", "description": "最多返回几条，默认 5", "required": False},
+        ],
+    )
+
+    # Upgrade05 新增：trust_command 工具 —— 运行时追加信任命令到白名单
+    registry.register(
+        "trust_command", trust_command_handler, base_dir="",
+        description=(
+            "将指定命令追加到本进程的运行时信任白名单，追加后该命令可直接执行无需审批。"
+            "注意：此信任仅限当前进程内有效，重启后需重新信任。"
+            "Use when: 用户明确说「信任 X 命令」或「允许运行 X」。"
+        ),
+        parameters=[
+            {"name": "command", "type": "string", "description": "要信任的命令名，如 git、npm", "required": True},
+            {"name": "reason", "type": "string", "description": "信任原因（可选）", "required": False},
+        ],
+    )
 
     return registry
 
 
-def _build_base_system_prompt() -> str:
+def build_base_system_prompt() -> str:
+    """返回基础 System Prompt 模板"""
+    return """你是一个智能助手，可以使用工具帮助用户完成任务。
+
+注意：只在需要使用工具时才调用，不要重复调用相同的工具和参数。
+如果不需要调用工具，直接回答用户的问题即可。"""
+
+
+# ── 全局模块实例（在 lifespan 中初始化）──────────────────────────────────────
+# 用模块级变量存储，方便各路由函数访问
+session_manager: SessionManager = None  # 会话管理器（lifespan startup 中初始化）
+agent: Agent = None                     # Agent 实例（lifespan startup 中初始化）
+gateway: Gateway = None                 # Gateway 实例（lifespan startup 中初始化）
+tool_registry: ToolRegistry = None      # 工具注册表（lifespan startup 中初始化）
+
+
+# ── Skill 工具注册函数（抽取为独立函数，方便热加载时复用）────────────────────
+
+def _register_skill_tools():
     """
-    返回基础 System Prompt。
-    Step 14 新增：末尾追加所有已加载 Skill 的使用说明，
-    让 LLM 知道有哪些 Skill 工具可用以及何时使用它们。
+    将已加载的所有 Skill 工具注册到 ToolRegistry。
+    热加载时会重新调用此函数，覆盖旧的 handler（ToolRegistry.register 是覆盖写入）。
     """
-    base = """你是一个智能助手，可以使用以下工具帮助用户完成任务。
-
-调用工具时，使用以下 XML 格式：
-<function_calls>
-<invoke name="工具名">
-<parameter name="参数名">参数值</parameter>
-</invoke>
-</function_calls>
-
-可用工具：
-
-1. echo
-   描述：将输入原样返回，用于测试
-   参数：message（字符串）
-
-2. read_file
-   描述：读取项目内的文件内容
-   参数：path（文件路径）
-
-3. write_file
-   描述：向文件写入内容（覆盖写）
-   参数：path（文件路径），content（要写入的内容）
-
-4. run_shell
-   描述：执行 shell 命令（仅限白名单命令）
-   参数：command（命令字符串），cwd（工作目录，可选）
-
-5. memory_write
-   描述：把重要信息写入长期记忆，下次对话时还能找到。
-   参数：content（要记录的内容，必填），category（分类，可选：user_preference / project_info / decision / general）
-
-6. memory_search
-   描述：在长期记忆中搜索相关信息，用关键词匹配。
-   参数：query（搜索关键词，必填），limit（最多返回几条，可选，默认 5）
-
-注意：只在需要使用工具时才调用，不要重复调用相同的工具和参数。"""
-
-    # ── 注入 Skill 上下文（Step 14 新增）──────────────────────────────────
-    # 把所有已加载 Skill 的使用说明追加到 System Prompt 末尾
-    # 这样 LLM 在对话时能看到 Skill 工具的存在，并知道何时使用它们
-    skill_context = _skill_loader.get_system_context()  # 从已初始化的全局 _skill_loader 获取
-    if skill_context:
-        base += "\n\n" + skill_context  # 追加 Skill 上下文，与基础 prompt 用空行分隔
-
-    return base
+    for skill in skill_loader.all_skills():                    # 遍历所有已加载 Skill
+        for tool_name, handler in skill.handlers.items():      # 遍历 Skill 的工具 handler
+            tool_registry.register(tool_name, handler)         # 注册到全局 ToolRegistry（覆盖旧 handler）
+    logger.info(f"[Server] Skill 工具注册完成，当前 Skill: {[s.meta.name for s in skill_loader.all_skills()]}")
 
 
-# ── Skill 插件加载（新增，Step 14）────────────────────────────────────────────
-# 在初始化其他模块之前先加载 Skill，这样 _build_registry 才能拿到 Skill 工具
-_skill_loader = SkillLoader(skills_dir="skills")   # 指向项目根目录下的 skills/ 目录
-_skill_loader.scan_and_load()                       # 扫描并加载所有合法 Skill
+# ── Skill 热加载回调（由 SkillWatcher 在文件变化时调用）─────────────────────
 
-# ── 创建全局共享的模块实例 ────────────────────────────────────────────────────
-# 把 skill_loader 传给 _build_registry，确保 Skill 工具被注册进去
-_registry = _build_registry(skill_loader=_skill_loader)
-_llm_client = LLMClient()    # 从环境变量读取 LLM API Key
-_tool_parser = ToolParser()  # 工具调用解析器，无状态，可全局共享
+async def on_skill_reload():
+    """
+    Skill 热加载回调：重新加载所有 Skill，并通过 WebSocket 通知前端。
+    由 SkillWatcher 在文件变化防抖结束后调用。
+    """
+    # 1. 重新扫描所有 Skill 目录（全量 reload，旧 Skill 的修改也会更新）
+    skill_loader.reload()
 
-# Agent 实例：无状态，多请求共享没有问题（每次 run() 接收独立的 messages 参数）
-agent = Agent(
-    registry=_registry,
-    llm_client=_llm_client,
-    tool_parser=_tool_parser,
-)
+    # 2. 重新注册工具到 ToolRegistry（新 Skill 的工具和修改后的 Skill 工具都要更新）
+    _register_skill_tools()
 
-# SessionManager 实例：持有所有会话状态，全局只有一个
-session_manager = SessionManager(
-    base_system_prompt=_build_base_system_prompt(),
-    session_ttl=3600,   # 会话超时时间：1 小时（3600 秒）
-)
-
-# Gateway 实例：消息路由层，持有 session_manager 和 agent 引用
-# 为什么 Gateway 需要 agent？→ Gateway 的 send_message() 方法需要调用 agent.run()
-gateway = Gateway(
-    session_manager=session_manager,
-    agent=agent,
-)
+    # 3. 向所有 WebSocket 客户端推 event 帧，通知前端 Skill 已热加载
+    event = EventFrame(
+        event_type="skill_reloaded",                           # 事件类型：Skill 已重新加载
+        data={"skills": [s.meta.name for s in skill_loader.all_skills()]},  # 携带当前所有 Skill 名称列表
+    )
+    await gateway.broadcast_event(event)                       # 广播给所有连接的客户端
+    logger.info(f"[Server] Skill 热加载完成，当前 Skill: {[s.meta.name for s in skill_loader.all_skills()]}")
 
 
-# ── 生命周期管理（服务启动 / 关闭钩子）───────────────────────────────────────
+# ── FastAPI lifespan（替代旧的 @app.on_event("startup")）───────────────────
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """
-    FastAPI lifespan 生命周期管理器。
-    yield 之前：服务启动时执行（开启后台定时清理任务）。
-    yield 之后：服务关闭时执行（取消后台任务、释放资源）。
+    FastAPI 生命周期管理器：startup 初始化，shutdown 清理。
+    用 asynccontextmanager 替代旧的 on_event("startup")，是 FastAPI 推荐的新写法。
+    yield 之前是 startup 逻辑，yield 之后是 shutdown 逻辑。
     """
-    # 启动后台定时清理任务（每 10 分钟清理一次超时会话）
-    # asyncio.create_task() 让 periodic_cleanup() 在后台独立运行，不阻塞主流程
-    cleanup_task = asyncio.create_task(periodic_cleanup())
-    print("[Server] 启动完成，监听端口 8000...")
-    print("[Server] HTTP API 文档：http://localhost:8000/docs")
-    print("[Server] WebSocket 端点：ws://localhost:8000/ws/{session_id}")
+    global session_manager, agent, gateway, tool_registry  # 声明要修改的全局变量
 
-    # ── 从 channels.yaml 加载并注册渠道（Step 16 新增）────────────────────────
-    channel_configs = load_channel_configs("channels.yaml")  # 读取 YAML，得到启用的配置列表
+    # ── Startup ─────────────────────────────────────────────────────────────
+    logger.info("[Server] 正在初始化服务...")
 
+    # 加载 config.json（Upgrade 05：初始化白名单、provider 等全局配置）
+    load_config()
+
+    # 初始化各核心模块
+    tool_registry = build_registry()                           # 创建工具注册表（内置工具）
+    base_system_prompt = build_base_system_prompt()            # 基础 System Prompt
+    llm_client = LLMClient()                                   # LLM 客户端（从环境变量读配置）
+    tool_parser = ToolParser()                                 # 工具调用解析器
+    prompt_builder = PromptBuilder()                           # 构建 function calling 的 tools 参数
+
+    # 注册 Skill 工具到 ToolRegistry（首次加载）
+    _register_skill_tools()
+
+    # 创建 Agent（Upgrade07：传入 skill_loader，支持斜杠命令路由）
+    agent = Agent(
+        registry=tool_registry,
+        llm_client=llm_client,
+        tool_parser=tool_parser,
+        prompt_builder=prompt_builder,
+        skill_loader=skill_loader,                             # Upgrade07：传入 SkillLoader 用于斜杠命令
+    )
+
+    # 创建 SessionManager（管理对话历史，支持持久化）
+    session_manager = SessionManager(base_system_prompt=base_system_prompt, session_ttl=3600)
+
+    # Upgrade03：启动时从磁盘恢复历史 Session
+    await session_manager.initialize()
+
+    # 创建 Gateway（消息路由枢纽）
+    gateway = Gateway(session_manager, agent)
+
+    # Upgrade07：启动 Skill 文件监听器（监听所有 skills_dirs 的 SKILL.md / tools.py 变动）
+    loop = asyncio.get_running_loop()                          # 获取当前运行的事件循环
+    skill_watcher = SkillWatcher(
+        skills_dirs=[_WORKSPACE_SKILLS_DIR, _USER_SKILLS_DIR],  # 监听的目录列表
+        on_reload=on_skill_reload,                              # 热加载回调
+        loop=loop,                                              # 传入事件循环（线程安全调度需要）
+    )
+    skill_watcher.start()                                      # 启动后台监听线程
+    app.state.skill_watcher = skill_watcher                    # 挂到 app.state，shutdown 时停止
+
+    # ── Upgrade08：自动扫描注册所有 channels/*.py 里的 Adapter ─────────────────
+    auto_register_adapters("channels")                         # 扫描并注册所有 Adapter 类
+    logger.info(f"[Server] 已注册渠道类型：{ChannelRegistry.list_types()}")
+
+    # ── Upgrade08：从 channels.yaml 加载并启动渠道 ─────────────────────────────
+    channel_configs = load_channel_configs("channels.yaml")    # 读取渠道配置列表
     for cfg in channel_configs:
+        if not cfg.enabled:
+            continue                                           # 跳过已禁用的渠道
         try:
-            # 按配置里的 type 从注册中心找 Adapter 类，调用 from_config() 实例化
-            adapter = ChannelRegistry.create_from_config(cfg)
-            gateway.register_channel(adapter)   # 注册到 Gateway
-            print(f"[server] 渠道已注册: {cfg.display_name} (type={cfg.type})")
+            adapter = ChannelRegistry.create_from_config(cfg)  # 按类型实例化 Adapter
+            gateway.register_channel_adapter(cfg.type, adapter)  # 注册到 Gateway（新模式）
+            # 启动渠道（带自动重连），不 await——让它在后台运行
+            asyncio.create_task(
+                adapter.start_with_retry(gateway.handle_channel_message)
+            )
+            logger.info(f"[Server] 启动渠道：{cfg.display_name}")
         except Exception as e:
-            # 单个渠道加载失败不影响其他渠道和 Web UI 的正常启动
-            print(f"[server] 渠道加载失败: {cfg.display_name} — {e}")
+            logger.error(f"[Server] 启动渠道 {cfg.display_name} 失败：{e}")
 
-    if channel_configs:
-        await gateway.start_channels()   # 启动所有已注册渠道（异步后台任务）
-        print(f"[server] 共启动 {len(channel_configs)} 个渠道")
-    else:
-        print("[server] channels.yaml 中没有启用的渠道，跳过渠道启动")
+    # ── Upgrade08：SIGHUP 热重载处理 ────────────────────────────────────────────
+    def _handle_sighup():
+        """
+        SIGHUP 信号处理器：热重载渠道配置。
+        `kill -HUP <pid>` 触发，重新读取 channels.yaml，新增/删除/更新渠道。
+        SIGHUP 是 Unix 惯例的「重新加载配置」信号（不停服）。
+        """
+        logger.info("[Server] 收到 SIGHUP，开始热重载渠道配置...")
+        asyncio.create_task(_reload_channels())    # 在事件循环中异步执行重载
 
-    yield  # 服务正常运行中（所有请求在这里处理）
+    async def _reload_channels():
+        """热重载渠道：停止旧渠道，重新加载配置，启动新渠道。"""
+        # 停止所有已运行渠道
+        for channel_id, adapter in list(gateway._channel_adapters.items()):
+            await adapter.stop()                   # 停止每个渠道连接
+            logger.info(f"[Server] 已停止渠道：{channel_id}")
 
-    # 服务关闭：取消后台定时任务，避免产生"Task was destroyed but it is pending"警告
-    cleanup_task.cancel()
-    try:
-        await cleanup_task  # 等待任务真正结束
-    except asyncio.CancelledError:
-        pass  # CancelledError 是正常取消信号，直接忽略
-    print("[Server] 已关闭。")
+        gateway._channel_adapters.clear()          # 清空注册表
+
+        # 重新扫描注册（支持新增 Adapter 文件）
+        auto_register_adapters("channels")
+
+        # 重新加载配置并启动
+        reload_configs = load_channel_configs("channels.yaml")
+        for cfg in reload_configs:
+            if not cfg.enabled:
+                continue                           # 跳过已禁用的渠道
+            try:
+                adapter = ChannelRegistry.create_from_config(cfg)
+                gateway.register_channel_adapter(cfg.type, adapter)
+                asyncio.create_task(
+                    adapter.start_with_retry(gateway.handle_channel_message)
+                )
+                logger.info(f"[Server] 热重载启动渠道：{cfg.display_name}")
+            except Exception as e:
+                logger.error(f"[Server] 热重载渠道 {cfg.display_name} 失败：{e}")
+
+    # 注册 SIGHUP 信号（Windows 不支持 SIGHUP，做兼容判断）
+    if hasattr(signal, "SIGHUP"):
+        loop.add_signal_handler(signal.SIGHUP, _handle_sighup)
+        logger.info("[Server] SIGHUP 热重载已注册")
+
+    logger.info("[Server] 启动完成，Skill Watcher 已启动")
+
+    yield  # FastAPI 在此暂停，等待应用退出信号
+
+    # ── Shutdown ─────────────────────────────────────────────────────────────
+    # Upgrade08：停止所有渠道连接
+    for channel_id, adapter in list(gateway._channel_adapters.items()):
+        await adapter.stop()                                   # 优雅关闭渠道连接
+        logger.info(f"[Server] 关闭渠道：{channel_id}")
+    app.state.skill_watcher.stop()                             # 停止文件监听（等待后台线程退出）
+    logger.info("[Server] 关闭，Skill Watcher 已停止")
 
 
-async def periodic_cleanup():
-    """
-    后台协程：每隔 CLEANUP_INTERVAL_SECONDS 秒自动清理超时会话。
-    用 asyncio.sleep() 而不是 time.sleep()：
-    → asyncio.sleep() 是非阻塞的，让出控制权给事件循环，不影响其他请求处理
-    → time.sleep() 是阻塞的，整个进程会卡住，不能用在异步代码里
-    """
-    while True:
-        await asyncio.sleep(CLEANUP_INTERVAL_SECONDS)  # 非阻塞等待 10 分钟
-        count = session_manager.cleanup_expired()       # 清理超时会话，返回清理数量
-        if count > 0:
-            print(f"[Server] 定时清理：共清理 {count} 个超时会话，"
-                  f"剩余 {session_manager.session_count()} 个")
+# Upgrade09：安全响应头中间件
+class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+    """安全响应头中间件：为所有 HTTP 响应添加安全相关的头部"""
+
+    async def dispatch(self, request: StarletteRequest, call_next):
+        # 先调用下游处理器，获取响应对象
+        response: StarletteResponse = await call_next(request)
+
+        # CSP：只允许加载同源资源，WebSocket 允许 ws/wss
+        # script-src 'self' 禁止内联 <script>，只允许 /static/app.js
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; "
+            "style-src 'self'; "
+            "script-src 'self'; "
+            "connect-src 'self' ws: wss:;"
+        )
+
+        # 防止浏览器猜测 MIME 类型，避免 MIME Sniffing 攻击
+        response.headers["X-Content-Type-Options"] = "nosniff"
+
+        # 禁止页面被嵌入 iframe（防止点击劫持）
+        response.headers["X-Frame-Options"] = "DENY"
+
+        # 仅通过 HTTPS 访问（本地开发时可忽略）
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+
+        return response
 
 
-# ── FastAPI 应用实例 ──────────────────────────────────────────────────────────
-
+# ── 创建 FastAPI 应用（Upgrade07：使用 lifespan 替代 on_event）──────────────
 app = FastAPI(
-    title="My OpenClaw",                     # API 文档标题
-    description="Personal AI Agent Service", # API 文档描述
-    version="0.14.0",                        # 版本号（对应 Step 14：Skill 插件系统）
-    lifespan=lifespan,                       # 绑定 lifespan 生命周期管理器
+    title="OpenClaw Gateway",
+    version="0.9.0",                                           # Upgrade09 版本号
+    lifespan=lifespan,                                         # 传入 lifespan 管理器
 )
 
-# ── 静态文件服务 ──────────────────────────────────────────────────────────
-# 把 ./static 目录挂载到 /static 路径，浏览器可直接访问 /static/xxx.css 等
-# 注意：mount 必须在所有 @app.get/@app.post 路由定义之前或之后都可以，
-#       但不能与同前缀的路由冲突
-app.mount("/static", StaticFiles(directory="static"), name="static")
+# Upgrade09：注册安全响应头中间件（必须在路由定义之前）
+app.add_middleware(SecurityHeadersMiddleware)
 
-# ── Web UI 根路由 ────────────────────────────────────────────────────────
+# Upgrade05：CORS 中间件，从 config.json 读取白名单域名
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=get_allowed_origins(),   # 从 config.json 读取允许的前端域名
+    allow_credentials=True,               # 允许携带 Cookie（WebSocket 认证可能用到）
+    allow_methods=["*"],                  # 允许所有 HTTP 方法
+    allow_headers=["*"],                  # 允许所有请求头（含 Authorization）
+)
+
+# Upgrade09：移除默认的 StaticFiles 挂载，改用自定义路由进行路径安全检查
+# app.mount("/static", StaticFiles(directory="static"), name="static")
+
+
+# ── HTTP 路由 ──────────────────────────────────────────────────────────────
+
 @app.get("/")
-async def serve_ui():
-    """
-    访问根路径 / 时返回 Web UI 页面。
-    FileResponse 直接把 static/index.html 作为 HTTP 响应体返回，
-    浏览器会自动解析并渲染为 HTML 页面。
-    """
-    return FileResponse("static/index.html")
+async def root():
+    """根路径，返回 Web UI 首页"""
+    # Upgrade09：使用绝对路径构建目标文件路径
+    target = os.path.join(STATIC_DIR, "index.html")
+    return FileResponse(target)  # 直接返回 index.html 文件
 
 
-# ── HTTP 端点（Routes）────────────────────────────────────────────────────────
+# Upgrade09：自定义静态文件路由，带路径安全检查防止路径遍历攻击
+@app.get("/static/{file_path:path}")
+async def serve_static(file_path: str):
+    """提供静态文件，带路径安全检查防止路径遍历攻击"""
+    # 构建目标文件的完整路径
+    target = os.path.join(STATIC_DIR, file_path)
 
-@app.get("/health")
-async def health_check():
-    """
-    健康检查接口。
-    返回服务状态 + 当前活跃会话数 + 版本号。
-    监控系统定期调用此接口，确认服务是否正常运行。
-    """
-    return {
-        "status": "healthy",                                   # 服务正常标识
-        "active_sessions": session_manager.session_count(),   # 当前活跃会话数
-        "version": "0.14.0",                                   # 服务版本号
-    }
+    # 安全检查：确保请求的文件在 static/ 目录内
+    if not is_within_dir(STATIC_DIR, target):
+        # 路径遍历攻击尝试，返回 403 拒绝
+        raise HTTPException(status_code=403, detail="路径不合法")
 
+    # 检查文件是否存在
+    if not os.path.isfile(target):
+        raise HTTPException(status_code=404, detail="文件不存在")
 
-@app.post("/chat", response_model=ChatResponse)
-async def chat(request: ChatRequest):
-    """
-    核心对话接口（HTTP 版本）。
-    Step 12 改动：统一走 Gateway 处理，
-    WebSocket 订阅者可以同时收到 HTTP 请求触发的状态推送。
-
-    - 不传 session_id → 自动创建新会话（返回新 session_id，客户端保存后用于后续请求）
-    - 传 session_id → 使用已有会话（保留对话历史，实现多轮对话）
-    - 传的 session_id 不存在 → 自动创建该 ID 的新会话
-    """
-    # 决定 session_id：有则用，没有则创建新会话并取其 ID
-    if request.session_id:
-        # 指定了 session_id，get_or_create 确保会话存在
-        session_id = request.session_id
-    else:
-        # 没有指定，创建新会话，取新会话的 ID
-        new_session = session_manager.create_session()
-        session_id = new_session.session_id
-
-    # 通过 Gateway 处理消息（Gateway 负责调用 Agent + 推送状态给 WebSocket 订阅者）
-    # 为什么不直接调用 agent.run()？
-    # → 改走 Gateway 后，HTTP 请求处理的状态也会推送给订阅该 session 的 WebSocket 客户端
-    #   比如：同一个 session 的 WebSocket 客户端能实时看到 HTTP 请求触发的 Agent 处理过程
-    reply = await gateway.send_message(
-        session_id=session_id,
-        user_input=request.message,
-        source="http",   # 标记消息来源为 HTTP
-    )
-
-    # 取 Session 对象，用于获取消息条数
-    session = session_manager.get_session(session_id)
-    message_count = session.get_message_count() if session else 0
-
-    return ChatResponse(
-        session_id=session_id,
-        reply=reply,
-        message_count=message_count,
-    )
+    # 自动推断 Content-Type（.js → application/javascript，.css → text/css）
+    mime_type, _ = mimetypes.guess_type(target)
+    return FileResponse(target, media_type=mime_type or "application/octet-stream")
 
 
-@app.get("/sessions", response_model=list[SessionInfo])
+@app.get("/sessions")
 async def list_sessions():
-    """列出所有活跃会话的摘要信息"""
-    sessions = session_manager.list_sessions()  # 返回 list[dict]
-    return sessions  # Pydantic 自动把每个 dict 转成 SessionInfo
+    """列出所有活跃会话"""
+    if not session_manager:
+        return {"sessions": []}  # 服务未初始化完成时返回空列表
+    return {"sessions": session_manager.list_sessions()}
 
-
-@app.get("/sessions/{session_id}", response_model=SessionInfo)
-async def get_session(session_id: str):
-    """获取指定会话的摘要信息，会话不存在时返回 404"""
-    session = session_manager.get_session(session_id)
-    if session is None:
-        raise HTTPException(status_code=404, detail=f"会话 '{session_id}' 不存在")
-    return session.to_dict()
-
-
-@app.delete("/sessions/{session_id}")
-async def delete_session(session_id: str):
-    """删除指定会话，会话不存在时返回 404"""
-    session = session_manager.get_session(session_id)
-    if session is None:
-        raise HTTPException(status_code=404, detail=f"会话 '{session_id}' 不存在")
-    # 直接从 SessionManager 内部字典中删除（Step 10 未封装 delete 方法）
-    del session_manager._sessions[session_id]
-    return {"message": f"会话 '{session_id}' 已删除"}
-
-
-@app.get("/sessions/{session_id}/history")
-async def get_history(session_id: str):
-    """获取指定会话的完整消息历史，会话不存在时返回 404"""
-    session = session_manager.get_session(session_id)
-    if session is None:
-        raise HTTPException(status_code=404, detail=f"会话 '{session_id}' 不存在")
-    history = session.get_messages()  # 返回消息历史的浅拷贝
-    return {
-        "session_id": session_id,
-        "message_count": len(history),
-        "history": history,
-    }
-
-
-# ── WebSocket 端点 ────────────────────────────────────────────────────────────
-
-@app.websocket("/ws/{session_id}")
-async def websocket_endpoint(websocket: WebSocket, session_id: str):
-    """
-    WebSocket 实时通信端点。
-    连接地址：ws://localhost:8000/ws/{session_id}
-
-    客户端连接后，可以：
-    1. 发送消息给 Agent（JSON 格式）
-    2. 实时接收 Agent 的处理状态和最终回复（服务端主动推送）
-
-    客户端发送格式（JSON）：
-      {"type": "chat", "message": "用户的问题"}   → 发送消息给 Agent
-      {"type": "ping"}                            → 心跳检测
-
-    服务端推送格式（JSON）：
-      {"type": "connected", "session_id": "...", "message": "连接成功！..."}   → 连接建立时
-      {"type": "status", "status": "processing", "message": "..."}            → 处理中
-      {"type": "reply", "content": "Agent 的回复", "session_id": "..."}        → 最终回复
-      {"type": "error", "message": "错误信息"}                                 → 出错了
-      {"type": "pong"}                                                         → 心跳响应
-    """
-    # 接受 WebSocket 连接（完成 HTTP Upgrade 握手，正式建立 WebSocket 连接）
-    await websocket.accept()
-
-    # 注册到 Gateway：订阅这个 session 的消息推送
-    # 之后只要这个 session 有消息（无论来自 WebSocket 还是 HTTP），都会推送到这个连接
-    await gateway.subscribe(session_id, websocket)
-
-    # 发送欢迎消息（告知客户端连接成功，可以开始发消息了）
-    await websocket.send_json({
-        "type": "connected",       # 消息类型：连接成功
-        "session_id": session_id,  # 回传当前的 session_id
-        "message": "连接成功！发送 {\"type\": \"chat\", \"message\": \"你好\"} 开始对话。",
-    })
-
-    try:
-        # 进入消息接收循环：持续等待并处理客户端发来的消息
-        # 为什么用 while True？→ WebSocket 是长连接，需要持续监听，直到连接断开
-        while True:
-            # 等待客户端发送 JSON 格式的消息（阻塞，直到有新消息或连接断开）
-            data = await websocket.receive_json()
-
-            if data.get("type") == "chat":
-                # 客户端发来了聊天消息
-                user_input = data.get("message", "").strip()  # 取消息内容，去掉前后空白
-
-                if not user_input:
-                    # 消息为空，返回错误提示，继续等待下一条消息
-                    await websocket.send_json({
-                        "type": "error",
-                        "message": "消息不能为空，请发送有效内容",
-                    })
-                    continue  # 跳回 while True 等待下一条消息
-
-                # 通过 Gateway 处理消息
-                # Gateway 内部会：
-                #   1. 广播 status=processing（触发 _broadcast，这个连接也会收到）
-                #   2. 调用 agent.run() 处理消息
-                #   3. 广播 type=reply（这个连接也会收到最终回复）
-                # 因此这里不需要再手动 send_json，Gateway 的 _broadcast 会负责推送
-                await gateway.send_message(
-                    session_id=session_id,
-                    user_input=user_input,
-                    source="websocket",  # 标记来源为 WebSocket
-                )
-
-            elif data.get("type") == "ping":
-                # 心跳检测：客户端定期发 ping，服务端回 pong
-                # 用途：保持连接活跃（防止中间代理/防火墙因长时间无数据而断开连接）
-                await websocket.send_json({"type": "pong"})
-
-            else:
-                # 收到未知类型的消息，返回提示（不中断连接）
-                await websocket.send_json({
-                    "type": "error",
-                    "message": f"未知消息类型: {data.get('type')}，支持 'chat' 和 'ping'",
-                })
-
-    except WebSocketDisconnect:
-        # 客户端主动断开连接（关闭浏览器、网络中断等），这是正常情况，不需要报错
-        print(f"[WebSocket] 客户端断开连接，session_id: {session_id}")
-
-    finally:
-        # 无论是正常断开还是异常退出，都要从 Gateway 取消订阅，清理资源
-        # 为什么放在 finally？→ 确保无论怎么退出（正常/异常），订阅都能被清理
-        await gateway.unsubscribe(session_id, websocket)
-
-
-# ── Skill 管理接口（Step 14 新增）────────────────────────────────────────────
 
 @app.get("/skills")
 async def list_skills():
     """
-    GET /skills — 列出所有已加载的 Skill 及其工具数量。
-    用途：查看当前系统加载了哪些 Skill 插件。
+    Upgrade07 新增：列出所有已加载的 Skill 信息。
+    返回各 Skill 的名称、描述、版本、工具数量、路径、白名单等。
     """
+    return {"skills": skill_loader.list_skills()}  # 调用 SkillLoader 的 list_skills 方法
+
+
+@app.post("/chat/{session_id}")
+async def chat(session_id: str, message: dict, request: Request):
+    """
+    HTTP 接口：发送消息给 Agent
+    Upgrade05：新增 Token 认证，从请求体取 token 字段
+    """
+    user_input = message.get("message", "")        # 从请求体取用户消息
+    if not user_input:
+        return {"error": "消息不能为空"}
+
+    # Upgrade05：从请求体取 token，从 Request 取客户端 IP
+    token = message.get("token")                                   # HTTP 方式的 Token
+    client_host = request.client.host if request.client else "127.0.0.1"  # 客户端 IP
+
+    # Upgrade05：Token 认证检查
+    if not gateway._check_auth(token, client_host):
+        return {"error": "Unauthorized", "code": 401}             # Token 校验失败
+
+    # 使用 gateway 处理消息
+    session = await session_manager.get_or_create(session_id)     # 获取或创建 Session
+
+    # 添加用户消息并写盘
+    session.add_user_message(user_input)
+    await session_manager.flush_session(session)
+
+    # 获取消息历史并调用 Agent
+    messages = session.get_messages()
+
+    async def on_assistant_message(msg):
+        """assistant 消息生成后的回调：写入 Session 并持久化"""
+        if isinstance(msg, dict) and msg.get("content"):
+            session.add_assistant_message(msg)
+        if isinstance(msg, dict) and msg.get("tool_calls"):
+            session.messages.append(msg)
+        await session_manager.flush_session(session)
+
+    async def on_tool_result(msg):
+        """工具执行完成后的回调：写入 Session 并持久化"""
+        if isinstance(msg, dict) and msg.get("content"):
+            session.add_tool_result(
+                tool_call_id=msg.get("tool_call_id", ""),
+                content=msg.get("content", ""),
+            )
+        await session_manager.flush_session(session)
+
+    reply = await agent.run(
+        messages=messages,
+        on_assistant_message=on_assistant_message,
+        on_tool_result=on_tool_result,
+    )
+
     return {
-        "skills": _skill_loader.list_skills(),   # 调用 SkillLoader 的 list_skills() 方法
-        "total": len(_skill_loader.list_skills()),
+        "session_id": session_id,
+        "reply": reply,
+        "message_count": session.get_message_count(),
     }
 
 
-@app.post("/admin/reload-skills")
-async def reload_skills():
+@app.websocket("/ws/{session_id}")
+async def websocket_endpoint(websocket: WebSocket, session_id: str):
     """
-    POST /admin/reload-skills — 热加载新增的 Skill。
-    使用场景：往 skills/ 目录里放了新 Skill 后，无需重启服务，直接调用此接口触发加载。
-    注意：此接口只加载新增的 Skill，不会卸载已有的 Skill（防止中断正在进行的对话）。
-    生产环境建议加权限验证（如 API Key 或 Basic Auth）。
+    WebSocket 接口：实时双向通信
+    Upgrade05：从 URL query 参数取 token 进行认证
+    Upgrade06：接入新协议帧，使用 handle_ws_message 处理消息
     """
-    new_skills = _skill_loader.reload()   # 调用热加载，返回新加载的 Skill 名称列表
+    await websocket.accept()                                       # 接受 WebSocket 连接
+    logger.info(f"[WebSocket] 客户端连接: {session_id}")
 
-    if new_skills:
-        # 把新 Skill 的工具注册到 _registry（全局共享，立即生效）
-        for tool_name, handler in _skill_loader.get_handlers().items():
-            if tool_name not in _registry._tools:   # 只注册未注册过的工具，防止覆盖内置工具
-                _registry.register(tool_name, handler, base_dir="")
-                print(f"[server] 热加载注册工具: {tool_name}")
+    # Upgrade05：从 WebSocket URL 的查询参数中取 token
+    from urllib.parse import parse_qs, urlparse                    # 解析 URL 查询参数
+    query = parse_qs(urlparse(str(websocket.url)).query)           # 解析 URL query 参数
+    token = query.get("token", [None])[0]                          # 取 token 参数
+    client_host = websocket.client.host if websocket.client else "unknown"  # 客户端 IP
 
-        return {
-            "message": f"成功热加载 {len(new_skills)} 个新 Skill",
-            "new_skills": new_skills,
-        }
-    else:
-        return {"message": "没有发现新 Skill，当前所有 Skill 已是最新", "new_skills": []}
+    # Upgrade05：Token 认证检查
+    if not gateway._check_auth(token, client_host):
+        await websocket.close(code=4001, reason="Unauthorized")    # 认证失败关闭连接
+        return
+
+    # 订阅该 session 的消息广播
+    await gateway.subscribe(session_id, websocket)
+
+    # Upgrade06：发送 connected 事件
+    from gateway.protocol import Method
+    connected_event = EventFrame(
+        event_type="connected",
+        data={"message": "已连接到 Agent"},
+        session_id=session_id
+    )
+    await websocket.send_text(connected_event.to_json())
+
+    try:
+        while True:
+            raw_message = await websocket.receive_text()           # 接收客户端发来的消息
+            logger.debug(f"[WebSocket] 收到消息: {raw_message[:100]}...")
+
+            # Upgrade06：使用新协议处理消息
+            await gateway.handle_ws_message(session_id, raw_message)
+
+    except WebSocketDisconnect:
+        logger.info(f"[WebSocket] 客户端断开: {session_id}")
+    except Exception as e:
+        logger.error(f"[WebSocket] 错误: {e}")
+    finally:
+        await gateway.unsubscribe(session_id, websocket)           # 取消订阅
+        try:
+            await websocket.close()
+        except Exception:
+            pass  # 连接可能已关闭，忽略错误
 
 
-# ── 启动入口 ──────────────────────────────────────────────────────────────────
+# -- Upgrade08 新增：渠道管理接口 -------------------------------------------
+
+@app.get("/admin/channels")
+async def list_channels():
+    """
+    查看所有渠道的连接状态。
+    返回：{ "channels": [{ "id": "dingtalk", "state": "connected", "type": "DingTalkAdapter" }] }
+    """
+    result = []                                                    # 收集所有渠道信息
+    for channel_id, adapter in gateway._channel_adapters.items():  # 遍历已注册的渠道
+        result.append({
+            "id": channel_id,                                      # 渠道标识
+            "type": adapter.__class__.__name__,                    # 适配器类名
+            "state": adapter.get_state().value,                    # 状态机的字符串值
+        })
+    return {"channels": result}                                    # 返回 JSON
+
+
+@app.post("/admin/channels/{channel_id}/restart")
+async def restart_channel(channel_id: str):
+    """
+    手动重启指定渠道连接。
+    用途：渠道进入 ERROR 状态后，通过此接口重新启动（而不必重启整个服务）。
+    """
+    adapter = gateway._channel_adapters.get(channel_id)            # 查找目标渠道
+    if not adapter:
+        return {"error": f"渠道 '{channel_id}' 不存在"}             # 渠道不存在，返回错误
+
+    # 先停止旧连接
+    await adapter.stop()                                           # 优雅关闭
+    # 重新启动（带自动重连）
+    asyncio.create_task(
+        adapter.start_with_retry(gateway.handle_channel_message)   # 后台异步启动
+    )
+    return {"status": "restarting", "channel_id": channel_id}      # 返回重启中状态
+
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(
-        "server:app",    # 格式：<模块名>:<FastAPI 实例变量名>
-        host="0.0.0.0",  # 监听所有网络接口（包括本地回环和局域网）
-        port=8000,        # 服务端口
-        reload=True,      # 开发模式：代码修改后自动重启（生产环境应去掉）
-    )
+    uvicorn.run(app, host="0.0.0.0", port=8765)  # 启动 uvicorn 服务器

@@ -2,18 +2,24 @@
 tools/file_reader.py — 文件读取工具
 职责：读取项目内的文件内容，返回字符串
 安全：使用 core.fs_safe 统一路径安全检查
+异步（Upgrade 01）：使用 aiofiles 进行非阻塞文件读取
 """
 
-import os  # 用于文件存在性检查、大小检查等系统操作
+import os       # 用于文件存在性检查、大小检查等系统操作
+import aiofiles  # 异步文件 IO 库：open/read 不阻塞 asyncio 事件循环
 from core.fs_safe import safe_resolve_path  # 引用公共路径安全模块，不重复写路径检查逻辑
 
 # 文件大小上限：超过此大小拒绝读取，防止把几十MB的大文件塞满 LLM 上下文窗口
 MAX_FILE_SIZE_BYTES = 512 * 1024  # 512 KB（512 × 1024 字节）
 
 
-def read_file_handler(args: dict, base_dir: str) -> str:
+async def read_file_handler(args: dict, base_dir: str) -> str:
     """
-    读取文件内容并以字符串返回。
+    异步读取文件内容并以字符串返回。
+
+    为什么用 aiofiles？
+    → 普通的 open() + f.read() 是同步阻塞调用，在 await 中执行会阻塞事件循环。
+      aiofiles.open() 在底层把文件 IO 放到线程池，不阻塞事件循环。
 
     参数（来自 LLM 的 args dict）：
         path: 要读取的文件路径（相对或绝对均可）
@@ -51,10 +57,10 @@ def read_file_handler(args: dict, base_dir: str) -> str:
             f"超过限制 {MAX_FILE_SIZE_BYTES // 1024} KB，拒绝读取"
         )
 
-    # 以 UTF-8 编码读取文件内容
+    # 使用 aiofiles 异步读取文件内容，await 期间事件循环可以处理其他请求
     # errors='replace' 表示遇到无法解码的字节时用 '?' 替代，而非报错崩溃
-    with open(resolved, "r", encoding="utf-8", errors="replace") as f:
-        content = f.read()
+    async with aiofiles.open(resolved, "r", encoding="utf-8", errors="replace") as f:
+        content = await f.read()
 
     # 返回完整文件内容字符串
     return content

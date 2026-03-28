@@ -1,101 +1,123 @@
 """
-channels/base.py — ChannelAdapter 抽象基类
-Step 15：所有具体渠道（钉钉、微信、终端命令行……）都必须继承这个基类，
-         实现三个抽象方法（start/stop/send），并在收到消息时调用 _dispatch()。
-
-扩展新渠道的步骤：
-    1. 在 channels/ 目录下新建一个文件，如 dingtalk.py
-    2. 从本文件 import ChannelAdapter
-    3. 继承 ChannelAdapter，实现 start()、stop()、send() 三个方法
-    4. 在合适时机（收到消息时）调用 await self._dispatch(incoming_msg)
-    5. 在 main.py 或 server.py 里注册：gateway.register_channel(DingTalkAdapter(...))
+channels/base.py -- ChannelAdapter 抽象基类（Upgrade 08 #26）
+新增：AdapterState 状态机枚举 + set_state() / get_state() 方法
+      start_with_retry() 带指数退避的自动重连方法
 """
 
-from abc import ABC, abstractmethod            # ABC：抽象基类；abstractmethod：声明抽象方法（子类必须实现）
-from typing import Callable, Awaitable, Optional  # 类型提示，让 IDE 能检查类型
-from channels.types import IncomingMessage, OutgoingMessage  # 统一的消息格式
+import asyncio                             # 异步等待（sleep）用于重连退避
+import logging                             # 日志输出（状态变化、重连信息）
+from abc import ABC, abstractmethod        # ABC：抽象基类；abstractmethod：强制子类实现
+from enum import Enum                      # 枚举类型，定义有限的状态集合
+from typing import Callable, Optional      # 类型提示：Callable 表示可调用对象，Optional 表示可选
+
+from channels.types import IncomingMessage, OutgoingMessage  # 统一消息格式（入站/出站）
+
+logger = logging.getLogger(__name__)       # 当前模块的 logger，日志带模块名方便定位
 
 
-# ── 类型别名 ────────────────────────────────────────────────────────────────────
-# 消息处理器类型：一个异步函数，接收 IncomingMessage，返回 OutgoingMessage
-# 这个类型是 Gateway 传给 Adapter 的"处理函数"的类型签名
-MessageHandler = Callable[[IncomingMessage], Awaitable[OutgoingMessage]]
+class AdapterState(Enum):
+    """
+    渠道适配器状态机。
+    状态转移：DISCONNECTED -> CONNECTING -> CONNECTED -> RECONNECTING -> CONNECTED / DISCONNECTED
+    清晰的状态有三个好处：
+      1. /admin/channels 接口可以展示每个渠道的真实连接状态
+      2. RECONNECTING 状态下可以实现自动重连逻辑
+      3. 调试时日志更清晰（而不是全都是 "连接中"）
+    """
+    DISCONNECTED = "disconnected"          # 已断开（初始状态，或主动停止后）
+    CONNECTING = "connecting"              # 连接中（已发起连接请求，尚未收到确认）
+    CONNECTED = "connected"                # 已连接（正常工作状态）
+    RECONNECTING = "reconnecting"          # 重连中（断线后自动重连）
+    ERROR = "error"                        # 错误状态（连接失败，需要人工干预）
 
 
 class ChannelAdapter(ABC):
     """
-    渠道适配器抽象基类。
-
-    Gateway 只通过这个接口与渠道交互，不关心底层是 Telegram、微信还是命令行。
-    每个具体渠道需要继承此类并实现 start()、stop()、send() 三个方法。
-
-    工作流程：
-        1. Gateway 调用 adapter.set_handler(handler) 注册消息处理器
-        2. Gateway 调用 await adapter.start() 启动渠道
-        3. Adapter 收到用户消息 → 构造 IncomingMessage → 调用 await self._dispatch(msg) 触发处理
-        4. _dispatch() 调用 handler（即 Gateway 的 _handle_channel_message）返回 OutgoingMessage
-        5. Adapter 调用 await self.send(outgoing_msg) 把回复发给用户
+    渠道适配器抽象基类（Upgrade 08 升级版）。
+    所有渠道（Terminal、DingTalk、未来的 Telegram 等）都继承此类。
     """
 
-    def __init__(self, channel_id: str):
-        self.channel_id = channel_id                  # 渠道唯一标识，如 "telegram" / "terminal"
-        self._handler: Optional[MessageHandler] = None  # 消息处理器，由 Gateway 通过 set_handler 注入
+    CHANNEL_TYPE: str = ""                 # 子类必须设置，用于 ChannelRegistry 查找
 
-    def set_handler(self, handler: MessageHandler) -> None:
-        """
-        注册消息处理器（由 Gateway 在 register_channel 时调用）。
-        Adapter 收到消息后，调用这个 handler 来处理消息并获取回复。
+    def __init__(self):
+        """初始化适配器的通用状态。"""
+        self._state: AdapterState = AdapterState.DISCONNECTED  # 初始为断开状态
+        self._on_message: Optional[Callable] = None            # 收到消息后的回调（由 Gateway 提供）
+        self._channel_prompt: str = ""     # 该渠道专属的 System Prompt 片段
 
-        参数：
-            handler — 一个异步函数，签名为 async (IncomingMessage) -> OutgoingMessage
-        """
-        self._handler = handler   # 把 Gateway 传来的处理函数保存下来，收到消息时调用
+    # -- 状态机接口 ---------------------------------------------------------------
+
+    def set_state(self, state: AdapterState) -> None:
+        """更新连接状态，同时打印日志（状态变化一目了然）。"""
+        old = self._state                  # 记住旧状态，打日志用
+        self._state = state                # 更新为新状态
+        if old != state:                   # 只在状态真正变化时打印（避免刷屏）
+            logger.info(f"[{self.__class__.__name__}] 状态变化：{old.value} -> {state.value}")
+
+    def get_state(self) -> AdapterState:
+        """获取当前连接状态（供 /admin/channels 接口读取）。"""
+        return self._state                 # 直接返回当前状态枚举值
+
+    def set_channel_prompt(self, prompt: str) -> None:
+        """设置该渠道专属的 System Prompt 补充说明（注入 Agent 上下文用）。"""
+        self._channel_prompt = prompt      # 保存渠道专属提示词
+
+    def get_channel_prompt(self) -> str:
+        """获取渠道专属 System Prompt 片段（空字符串表示没有特殊说明）。"""
+        return self._channel_prompt        # 返回已设置的提示词
+
+    # -- 抽象接口（子类必须实现）---------------------------------------------------
+
+    @classmethod
+    @abstractmethod
+    def from_config(cls, config) -> "ChannelAdapter":
+        """从 ChannelConfig 构造 Adapter 实例（工厂方法，ChannelRegistry 调用此方法）。"""
+        ...                                # 子类实现：从 config.params 取参数并创建实例
 
     @abstractmethod
-    async def start(self) -> None:
-        """
-        启动渠道监听（子类必须实现）。
-
-        不同渠道的启动方式差异很大：
-            钉钉：启动 HTTP Server 接收钉钉机器人 Webhook 推送（POST 请求）
-            微信公众号：启动 HTTP Server 监听公众号推送
-            终端命令行：启动 input() 读取循环
-        """
-        pass
+    async def start(self, on_message: Callable) -> None:
+        """启动渠道连接，收到消息后调用 on_message(IncomingMessage)。"""
+        ...                                # 子类实现：建立连接并注册消息回调
 
     @abstractmethod
     async def stop(self) -> None:
-        """
-        停止渠道（子类必须实现）。
-        关闭连接、停止轮询、释放资源等清理工作在这里做。
-        """
-        pass
+        """停止渠道连接，释放资源。"""
+        ...                                # 子类实现：断开连接、清理资源
 
     @abstractmethod
     async def send(self, message: OutgoingMessage) -> None:
-        """
-        发送消息给用户（子类必须实现）。
+        """向该渠道的用户发送消息。"""
+        ...                                # 子类实现：调用渠道 API 发送消息
 
-        不同渠道发送消息的方式不同：
-            钉钉：调用钉钉机器人的 Webhook 接口发送消息（POST JSON 到钉钉服务器）
-            微信：调用微信客服消息接口
-            终端命令行：print() 到控制台
-        """
-        pass
+    # -- 自动重连（可选覆盖）------------------------------------------------------
 
-    async def _dispatch(self, incoming: IncomingMessage) -> OutgoingMessage:
+    async def start_with_retry(
+        self,
+        on_message: Callable,
+        max_retries: int = 5,
+        base_delay: float = 2.0,
+    ) -> None:
         """
-        内部方法：把收到的入站消息分发给已注册的处理器（Gateway）。
-
-        子类在收到用户消息时调用此方法：
-            outgoing = await self._dispatch(incoming_msg)
-        然后用 await self.send(outgoing) 把回复发给用户。
-
-        如果还没有注册处理器（set_handler 没被调用），抛出 RuntimeError 提醒开发者。
+        带自动重连的启动方法。
+        使用指数退避（2s, 4s, 8s, 16s, 32s），避免频繁重连轰炸服务器。
+        超过 max_retries 次后进入 ERROR 状态，停止重试（需要人工干预）。
         """
-        if not self._handler:
-            # 安全检查：防止忘记调用 set_handler 就收到消息时静默失败
-            raise RuntimeError(
-                f"[{self.channel_id}] 未设置消息处理器，请先调用 adapter.set_handler(handler)"
-            )
-        return await self._handler(incoming)   # 调用 Gateway 注册的处理函数，拿到回复
+        retries = 0                        # 已重试次数计数器
+        while retries <= max_retries:      # 重试次数不超过上限
+            try:
+                await self.start(on_message)  # 尝试启动（阻塞直到连接断开）
+                retries = 0                # 连接成功过后断开，重置重试计数
+            except Exception as e:
+                retries += 1               # 连接失败，重试计数 +1
+                if retries > max_retries:  # 超过最大重试次数
+                    self.set_state(AdapterState.ERROR)  # 进入 ERROR 状态
+                    logger.error(
+                        f"[{self.__class__.__name__}] 重连失败 {retries} 次，进入 ERROR 状态：{e}"
+                    )
+                    return                 # 放弃重试，返回
+                delay = base_delay * (2 ** (retries - 1))  # 指数退避：2, 4, 8, 16, 32 秒
+                self.set_state(AdapterState.RECONNECTING)  # 更新状态为重连中
+                logger.warning(
+                    f"[{self.__class__.__name__}] 连接断开，{delay:.0f}s 后第 {retries} 次重连..."
+                )
+                await asyncio.sleep(delay)  # 等待退避时间后重试

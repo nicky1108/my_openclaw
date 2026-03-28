@@ -9,45 +9,27 @@ tools/shell_runner.py — Shell 命令执行工具
 设计来源：参考 OpenClaw exec-approvals-allowlist.ts 和 exec-safe-bin-policy-profiles.ts
   OpenClaw DEFAULT_SAFE_BINS = ["cut", "uniq", "head", "tail", "tr", "wc"]
   我们的实现更宽松，保留常用开发命令，后续可收紧
+
+升级（Upgrade 01）：使用 asyncio.create_subprocess_exec 替代 subprocess.run
+  实现真正的异步子进程执行，不阻塞事件循环
+
+升级（Upgrade 06）：审批改为推送 event 帧
+  - 新增 gateway 和 session_id 参数，支持通过 Gateway 推送审批弹窗
+  - 有 Gateway 时走真实弹窗审批流程，无 Gateway 时降级到文字提示兜底
 """
 
-import subprocess  # Python 标准库：运行外部进程，捕获 stdout / stderr
-import shlex       # Python 标准库：正确解析 shell 命令行（处理引号、转义等）
-import re          # Python 标准库：正则表达式，用于危险模式匹配
+import asyncio  # asyncio.create_subprocess_exec：真正异步的子进程，不阻塞事件循环
+import json      # 标准库：用于 trust_command_handler 返回 JSON 格式结果
+import shlex     # Python 标准库：正确解析 shell 命令行（处理引号、转义等）
+import re        # Python 标准库：正则表达式，用于危险模式匹配
 
-# ── 第一层安全：白名单 ──────────────────────────────────────────────────────
-# 只有这些命令可以自动执行，无需用户逐次审批
+from core.config_loader import get_safe_commands, trust_add  # Upgrade05：从配置中心读取白名单，支持运行时追加
+from types_ import ToolResult  # Upgrade06：使用统一的 ToolResult 类型
+
+# ── 第一层安全：白名单（Upgrade05：改为从 config.json 动态加载）──────────────
+# 白名单命令集合不再硬编码，改为调用 get_safe_commands() 从配置中心获取
 # 原则：只读操作、无副作用的系统查询、文本处理工具
-# 来源：参考 OpenClaw DEFAULT_SAFE_BINS，适当扩充以覆盖常见开发需求
-SAFE_COMMANDS = {
-    # 文件与目录查看（只读，不修改任何内容）
-    "ls",    # 列出目录内容
-    "pwd",   # 打印当前工作目录
-    "cat",   # 打印文件内容
-    "head",  # 打印文件前 N 行
-    "tail",  # 打印文件后 N 行
-    "wc",    # 统计行数 / 字数 / 字节数
-    "find",  # 在目录树中查找文件
-    "grep",  # 在文件中搜索文本
-    "echo",  # 打印字符串（注意：echo 本身无副作用）
-    # 文本处理（流式处理，不修改原文件）
-    "cut",   # 按列截取文本
-    "uniq",  # 去除相邻重复行
-    "tr",    # 字符替换/删除
-    "sort",  # 排序文本行
-    "awk",   # 文本提取与处理
-    "sed",   # 流式文本编辑（查看用法，配合 -n 不修改文件）
-    # Python 解释器（允许运行脚本，Step 08 信任范围内）
-    "python",   # Python 2 兼容入口
-    "python3",  # Python 3 入口
-    # 系统状态查询（只读）
-    "date",    # 当前日期时间
-    "whoami",  # 当前用户名
-    "uname",   # 系统信息
-    "df",      # 磁盘使用情况
-    "du",      # 目录大小
-    "env",     # 环境变量列表
-}
+# 来源：参考 OpenClaw DEFAULT_SAFE_BINS，由 config.json 统一管理
 
 # ── 第二层安全：危险模式黑名单 ─────────────────────────────────────────────
 # 这些模式的命令直接拒绝，不进入白名单检查，也不进入审批流程
@@ -112,79 +94,198 @@ def _get_base_command(command: str) -> str:
     return ""  # 无法解析命令时，返回空字符串，后续白名单检查会拒绝
 
 
-def run_shell_handler(args: dict, base_dir: str) -> str:
+async def execute_shell_handler(
+    params: dict,
+    gateway=None,        # Upgrade06：Gateway 实例（可选，有则走弹窗审批，无则走文字提示兜底）
+    session_id: str = "" # Upgrade06：当前 Session ID（审批弹窗需要知道推给哪个前端）
+) -> ToolResult:
     """
-    执行 shell 命令，返回执行结果字符串。
+    Upgrade06：执行 shell 命令，返回 ToolResult 结果。
+    支持通过 Gateway 推送审批弹窗，实现真正的异步审批流程。
 
-    参数（来自 LLM 的 args dict）：
-        command: 要执行的 shell 命令字符串
-        cwd:     命令的工作目录（可选，默认使用 base_dir）
+    参数：
+        params: 包含 command（命令）和 explanation（用途说明）
+        gateway: Gateway 实例，用于推送审批弹窗（可选）
+        session_id: 当前 Session ID，用于确定审批弹窗推送给哪个客户端
 
-    返回：包含 [stdout] / [stderr] / [退出码] 的结果字符串，或错误描述
+    返回：
+        ToolResult：统一的结果类型，包含 success、output、error 字段
     """
-    # 从 args 取 command，strip() 去除首尾空白
-    command = args.get("command", "").strip()
+    # 从 params 取 command，strip() 去除首尾空白
+    command = params.get("command", "").strip()
+    # 从 params 取 explanation，用于审批弹窗显示命令用途
+    explanation = params.get("explanation", "").strip()
+
     if not command:
-        return "错误：缺少 command 参数"
+        # 命令为空：返回错误结果
+        return ToolResult(
+            success=False,
+            error={"code": "MISSING_COMMAND", "message": "错误：缺少 command 参数"}
+        )
 
     # ── 第二层：危险模式检查（优先级最高，直接拒绝）──────────────────────
     if _is_dangerous(command):
-        return (
-            f"拒绝执行：命令 '{command}' 匹配了危险模式（如删除、权限提升、网络操作等），"
-            f"此类命令不被允许执行。"
+        return ToolResult(
+            success=False,
+            error={
+                "code": "DANGEROUS_COMMAND",
+                "message": (
+                    f"拒绝执行：命令 '{command}' 匹配了危险模式（如删除、权限提升、网络操作等），"
+                    f"此类命令不被允许执行。"
+                )
+            }
         )
 
     # ── 第一层：白名单检查 ────────────────────────────────────────────────
     base_cmd = _get_base_command(command)  # 提取命令名，如 "ls"
-    if base_cmd not in SAFE_COMMANDS:
-        # 不在白名单：当前简化实现返回「需要审批」提示
-        # 真正的异步审批流程在 Step 11（HTTP Server）接入后再实现
-        return (
-            f"命令 '{command}' 不在自动执行白名单中，需要用户审批。\n"
-            f"白名单命令：{', '.join(sorted(SAFE_COMMANDS))}\n"
-            f"请告知用户：你需要执行 '{command}'，是否允许？"
-        )
+    if base_cmd not in get_safe_commands():   # Upgrade05：从配置中心动态读白名单，支持 trust_add 追加
+        # 不在白名单：Upgrade06 改为通过 Gateway 推送审批弹窗
+        if gateway is not None and session_id:
+            # 有 Gateway 实例：走真实的弹窗审批流程（Upgrade 06 升级后）
+            approved = await gateway.request_approval(
+                session_id=session_id,
+                command=command,
+                explanation=explanation if explanation else f"执行命令：{command}"
+            )
+            if not approved:
+                # 用户拒绝：返回拒绝结果，Agent 会知道用户不允许
+                return ToolResult(
+                    success=False,
+                    error={"code": "USER_REJECTED", "message": f"用户拒绝执行命令：{command}"}
+                )
+            # 用户允许：不 return，继续往下执行命令
+        else:
+            # 无 Gateway（CLI 模式或单元测试）：降级到文字提示兜底，保持向前兼容
+            return ToolResult(
+                success=False,
+                error={
+                    "code": "APPROVAL_REQUIRED",
+                    "message": (
+                        f"命令 '{command}' 不在白名单中，需要用户审批。\n"
+                        f"白名单命令：{', '.join(sorted(get_safe_commands()))}\n"
+                        f"请告知用户：你需要执行 '{command}'，是否允许？"
+                    )
+                }
+            )
 
-    # ── 确定工作目录：优先用 args 传入的 cwd，没有则用 base_dir ───────────
-    cwd = args.get("cwd", base_dir)
+    # ── 确定工作目录：优先用 params 传入的 cwd，没有则用当前目录 ───────────
+    cwd = params.get("cwd", ".")
 
     try:
-        # subprocess.run 执行外部命令
-        # shell=True：让命令经过 /bin/sh 解释，支持管道、通配符、环境变量等
-        # capture_output=True：捕获 stdout 和 stderr（等价于 stdout=PIPE, stderr=PIPE）
-        # text=True：输出以 str 形式返回，而非 bytes
-        # cwd：设置命令的工作目录
-        # timeout：超时后抛出 TimeoutExpired 异常，防止命令挂死
-        result = subprocess.run(
-            command,
-            shell=True,
-            capture_output=True,
-            text=True,
-            cwd=cwd,
-            timeout=COMMAND_TIMEOUT_SECONDS,
+        # 解析命令为 token 列表（shlex.split 正确处理引号）
+        cmd_parts = shlex.split(command)
+
+        # asyncio.create_subprocess_exec：创建异步子进程
+        # *cmd_parts 把命令列表展开为位置参数（更安全，避免 shell 注入）
+        # stdout/stderr=PIPE：捕获输出，不打印到控制台
+        # cwd=cwd：在指定工作目录下执行
+        proc = await asyncio.create_subprocess_exec(
+            *cmd_parts,
+            stdout=asyncio.subprocess.PIPE,   # 捕获标准输出
+            stderr=asyncio.subprocess.PIPE,   # 捕获标准错误输出
+            cwd=cwd,                          # 工作目录
         )
+
+        # await communicate()：等待子进程结束，收集 stdout 和 stderr
+        # timeout 超时后会抛出 asyncio.TimeoutError
+        stdout, stderr = await asyncio.wait_for(
+            proc.communicate(),
+            timeout=COMMAND_TIMEOUT_SECONDS,   # 超过 30 秒强制终止
+        )
+
+        # 解码输出：bytes → str，errors='replace' 遇到乱码用 ? 替代
+        stdout_str = stdout.decode("utf-8", errors="replace").strip()
+        stderr_str = stderr.decode("utf-8", errors="replace").strip()
 
         # 构建多段返回结果，LLM 能清晰看到 stdout、stderr、退出码三部分
         output_parts = []
 
-        # 只有 stdout 不为空时才加入输出（strip() 去掉末尾换行）
-        if result.stdout.strip():
-            output_parts.append(f"[stdout]\n{result.stdout.strip()}")
+        # 只有 stdout 不为空时才加入输出
+        if stdout_str:
+            output_parts.append(f"[stdout]\n{stdout_str}")
 
         # 只有 stderr 不为空时才加入（某些程序把正常信息写到 stderr，不一定是错误）
-        if result.stderr.strip():
-            output_parts.append(f"[stderr]\n{result.stderr.strip()}")
+        if stderr_str:
+            output_parts.append(f"[stderr]\n{stderr_str}")
 
         # 退出码始终包含：0 表示成功，非 0 通常表示出错
-        output_parts.append(f"[退出码] {result.returncode}")
+        output_parts.append(f"[退出码] {proc.returncode}")
 
         # 用换行分隔各部分拼成最终字符串
-        return "\n".join(output_parts) if output_parts else f"命令执行完毕，无输出（退出码 {result.returncode}）"
+        output = "\n".join(output_parts)
 
-    except subprocess.TimeoutExpired:
-        # 命令运行超过 COMMAND_TIMEOUT_SECONDS 秒，被系统强制终止
-        return f"错误：命令执行超时（超过 {COMMAND_TIMEOUT_SECONDS} 秒），已强制终止"
+        # Upgrade06：返回 ToolResult 统一格式
+        return ToolResult(
+            success=(proc.returncode == 0),  # 退出码 0 表示成功
+            data=output,  # 使用 data 字段存储输出内容
+            error=None if proc.returncode == 0 else {"code": "EXIT_ERROR", "message": f"退出码：{proc.returncode}"}
+        )
+
+    except asyncio.TimeoutError:
+        # 超时：强制终止子进程，返回超时错误
+        proc.kill()   # 发送 SIGKILL，强制终止子进程，防止它继续在后台运行
+        return ToolResult(
+            success=False,
+            error={"code": "TIMEOUT", "message": f"错误：命令执行超时（超过 {COMMAND_TIMEOUT_SECONDS} 秒），已强制终止"}
+        )
 
     except Exception as e:
         # 捕获其他意外错误（如 cwd 不存在、权限拒绝等），防止工具调用崩溃
-        return f"错误：命令执行失败：{e}"
+        return ToolResult(
+            success=False,
+            error={"code": "EXECUTION_ERROR", "message": f"错误：命令执行失败：{e}"}
+        )
+
+
+# ── Upgrade05 新增：trust_command 工具 ────────────────────────────────────────
+
+async def trust_command_handler(args: dict, base_dir: str = "") -> str:
+    """
+    工具：trust_command
+    功能：将指定命令追加到运行时信任白名单（本进程内有效，重启归零）
+    参数：
+      - command (str)：要信任的命令名，如 "git"、"npm"
+      - reason  (str)：信任原因（可选，记录日志用）
+
+    返回：JSON 字符串，包含操作结果信息
+    """
+    command: str = args.get("command", "").strip()  # 取出命令名，去除两端空白
+    reason:  str = args.get("reason", "（未说明）")  # 取出信任原因，默认为未说明
+
+    if not command:
+        # command 为空时直接返回错误，不做任何变更
+        return json.dumps(
+            {"success": False, "error": "命令名不能为空"},
+            ensure_ascii=False,  # 允许中文直接输出，不转义
+        )
+
+    trust_add(command)  # 调用 config_loader 的 trust_add，追加到运行时白名单
+
+    # 构建成功结果（JSON 格式，LLM 能清晰读取）
+    result = {
+        "success": True,                           # 标记操作成功
+        "trusted_command": command,                 # 已信任的命令名
+        "reason": reason,                           # 信任原因
+        "note": "此信任仅在当前进程内有效，重启后归零",  # 提示用户：临时信任，不持久
+    }
+    return json.dumps(result, ensure_ascii=False)  # 返回 JSON 字符串
+
+
+# ── 兼容旧版 run_shell_handler ─────────────────────────────────────────────
+# Upgrade06：保留旧版函数签名，但内部调用新版 execute_shell_handler
+
+async def run_shell_handler(args: dict, base_dir: str) -> str:
+    """
+    兼容旧版的 shell 命令执行函数（Upgrade06 保留）。
+    内部调用 execute_shell_handler，但返回字符串格式（而非 ToolResult）。
+    用于不需要审批机制的 CLI 模式或旧代码。
+    """
+    # 调用新版 handler，不传 gateway 和 session_id（降级到文字提示模式）
+    result = await execute_shell_handler(args, gateway=None, session_id="")
+
+    # 把 ToolResult 转回字符串格式（兼容旧代码）
+    if result.success:
+        return result.data if result.data else "命令执行成功（无输出）"
+    else:
+        error_msg = result.error.get("message", "未知错误") if result.error else "未知错误"
+        return f"错误：{error_msg}"

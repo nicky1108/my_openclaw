@@ -1,51 +1,142 @@
-# core/prompt_builder.py
-# Prompt 构建器：把工具列表转成 LLM 能理解的 System Prompt 文本
-# 将工具的名称、描述、参数等元信息格式化为自然语言指令
+"""
+core/prompt_builder.py — Prompt 构建器
+职责：
+  1. 构建 system prompt（角色定义 + 记忆注入）
+  2. 构建 tools 参数（OpenAI function calling 格式，供 LLMClient 传入 API）
+升级点（Upgrade02）：
+  - 原来：把工具列表格式化为 XML 文字描述，注入 System Prompt，"教" LLM 用 XML 格式调工具
+  - 现在：工具描述改为标准 JSON tools 参数，System Prompt 里不再有 XML 格式说明
+  - 好处：模型原生支持 function calling，不需要额外提示，调用稳定性大幅提升
+"""
 
-from types_ import ToolDefinition  # 导入工具定义数据结构，用于类型标注
+from types_ import ToolDefinition   # 工具定义数据结构，含 name/description/parameters
 
 
 class PromptBuilder:
-    """Prompt 构建器，负责把工具列表组装成 System Prompt"""
+    """
+    构建发给 LLM 的 system prompt 和 tools 参数。
 
-    def build_system_prompt(self, tools: list[ToolDefinition]) -> str:
+    职责分离：
+    - build_system_prompt()：只构建 system 消息的文字内容（角色定位 + 记忆）
+    - build_tools()：构建 OpenAI function calling 格式的 tools 参数列表
+    两者分开，因为 system prompt 是 messages 列表的第一条，tools 是 API 的独立参数。
+    """
+
+    def build_system_prompt(
+        self,
+        role_desc: str = "你是一个有用的 AI 助手。",
+        memory_context: str = "",
+    ) -> str:
         """
-        根据已注册的工具列表，生成完整的 System Prompt 字符串
-        tools: ToolDefinition 对象的列表
-        返回: 格式化好的 System Prompt 字符串
+        构建 system prompt 文字内容。
+
+        参数：
+            role_desc:      角色描述（Agent 的定位和性格）
+            memory_context: 从记忆库检索到的相关记忆（Upgrade04 注入，现在传空字符串即可）
+
+        返回：
+            system prompt 字符串，作为 messages 列表第一条消息的 content
         """
-        # System Prompt 的开头：告诉 LLM 它的角色以及有哪些工具可用
-        lines = ["你是一个智能助手，可以使用以下工具来帮助用户："]
+        parts = []   # 用列表拼接，最后 join，比直接 += 字符串更清晰
 
-        # 遍历每个工具，把元信息格式化成文字段落
-        for tool in tools:
-            # 添加空行和工具名称标题（Markdown 三级标题格式）
-            lines.append(f"\n### {tool.name}")
+        # 角色描述：告诉 LLM 它是什么、应该怎么表现
+        parts.append(role_desc)
 
-            # 添加工具描述，让 LLM 了解这个工具的用途
-            lines.append(tool.description)
+        # 记忆上下文：如果有相关记忆，注入到 system prompt 尾部
+        # 这样 LLM 在回复时能"想起"之前的相关信息
+        if memory_context:
+            parts.append(f"\n\n## 相关记忆\n{memory_context}")
 
-            # 添加"参数："小节标题
-            lines.append("参数：")
+        return "\n".join(parts)   # 用换行符拼接所有部分
 
-            # 遍历该工具的所有参数，逐一格式化
-            for param_name, param_info in tool.parameters.properties.items():
-                # 判断该参数是否在必填列表中，标注"必填"或"可选"
-                required_label = "必填" if param_name in tool.parameters.required else "可选"
+    def build_tools(self, tool_definitions: list[ToolDefinition]) -> list[dict]:
+        """
+        将内部 ToolDefinition 列表转为 OpenAI function calling 格式的 tools 参数。
 
-                # 拼成"  - 参数名（必填/可选）：参数描述"的格式，两个空格缩进
-                lines.append(f"  - {param_name}（{required_label}）：{param_info.description}")
+        参数：
+            tool_definitions: ToolRegistry 中已注册的工具定义列表
 
-        # 添加空行后，附上工具调用格式说明，告诉 LLM 如何调用工具
-        lines.append("\n调用工具时，使用以下格式：")
-        lines.append("<function_calls>")                          # 调用块开始标签
-        lines.append('<invoke name="工具名">')                    # 指定工具名的标签
-        lines.append('<parameter name="参数名">参数值</parameter>')  # 填写参数的标签格式
-        lines.append("</invoke>")                                 # 调用块内层结束标签
-        lines.append("</function_calls>")                         # 调用块外层结束标签
+        返回：
+            list[dict]，每个 dict 是 OpenAI tools 参数格式的工具描述：
+            [
+              {
+                "type": "function",
+                "function": {
+                  "name": "echo",
+                  "description": "...",
+                  "parameters": {
+                    "type": "object",
+                    "properties": {...},
+                    "required": [...]
+                  }
+                }
+              },
+              ...
+            ]
 
-        # 添加兜底说明：不需要工具时直接回答
-        lines.append("\n如果不需要调用工具，直接回答即可。")
+        为什么是这个格式？
+        -> 这是 OpenAI API 规定的 function calling 格式。
+          把工具定义传给 API 的 tools 参数，模型就知道有哪些工具可以调用，
+          不再需要在 System Prompt 里用自然语言解释。
+        """
+        tools = []   # 收集所有工具的定义
 
-        # 用换行符把所有行拼接成一个完整字符串并返回
-        return "\n".join(lines)
+        for tool_def in tool_definitions:
+            # 构建每个工具的 function 描述
+            function_spec = {
+                "name": tool_def.name,           # 工具名，LLM 调用时用这个名字
+                "description": tool_def.description,  # 工具描述，帮助 LLM 判断何时调用
+            }
+
+            # 构建 parameters（JSON Schema 格式）
+            # 把 ToolDefinition 的 parameters 字段转为 JSON Schema
+            if tool_def.parameters and tool_def.parameters.params:
+                properties = {}   # JSON Schema properties
+                required = []     # 必填参数列表
+
+                for param in tool_def.parameters.params:
+                    # 每个参数转为 JSON Schema property
+                    prop = {"description": param.description}   # 参数描述
+
+                    # 类型映射：ToolParam 的 type 字段 -> JSON Schema type
+                    # JSON Schema 标准类型：string / number / integer / boolean / array / object
+                    type_mapping = {
+                        "str": "string",
+                        "string": "string",
+                        "int": "integer",
+                        "integer": "integer",
+                        "float": "number",
+                        "number": "number",
+                        "bool": "boolean",
+                        "boolean": "boolean",
+                    }
+                    # 未知类型默认 string，不让类型映射失败卡住整个构建
+                    prop["type"] = type_mapping.get(param.type, "string")
+
+                    properties[param.name] = prop   # 以参数名为 key 存入 properties
+
+                    # 必填参数列表：required 字段默认为 True，除非明确设置为 False
+                    if getattr(param, "required", True):
+                        required.append(param.name)
+
+                function_spec["parameters"] = {
+                    "type": "object",           # JSON Schema 规定顶层 type 为 object
+                    "properties": properties,   # 各参数的 schema
+                    "required": required,       # 必填参数名列表
+                }
+            else:
+                # 没有参数的工具，给一个空的 parameters schema
+                # 注意：不能省略 parameters 字段，否则部分 API 会报错
+                function_spec["parameters"] = {
+                    "type": "object",
+                    "properties": {},
+                    "required": [],
+                }
+
+            # 包装成 OpenAI tools 格式（type 固定为 "function"）
+            tools.append({
+                "type": "function",         # 固定值，当前 OpenAI 只支持 function 类型
+                "function": function_spec,  # 包含 name/description/parameters
+            })
+
+        return tools   # 返回完整的 tools 参数列表

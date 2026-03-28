@@ -9,10 +9,18 @@ core/loop_detector.py — 重复工具调用检测
   WARNING_THRESHOLD      = 10   — 同一指纹 10 次：WARNING 级别
   CRITICAL_THRESHOLD     = 20   — 同一指纹 20 次：CRITICAL 级别
   GLOBAL_CIRCUIT_BREAKER = 30   — 总调用次数 30 次：全局熔断
+
+升级（Upgrade 06）：新增序列滑动窗口检测
+  - 新增 call_sequence 列表，记录最近 N 次工具调用名称
+  - 检测 A→B→A→B 交替循环模式（如 file_reader → memory_save → file_reader → memory_save）
+  - 检测到模式时触发 CRITICAL 级别告警，并写入 data/loop_logs.jsonl 日志
 """
 
 import hashlib   # Python 标准库：提供 md5 等哈希算法，用于生成工具调用指纹
 import json      # Python 标准库：将 args dict 序列化为字符串，作为哈希输入
+import time      # Upgrade06：用于记录日志时间戳
+import os        # Upgrade06：用于创建日志目录
+from pathlib import Path  # Upgrade06：用于处理日志文件路径
 from dataclasses import dataclass, field  # dataclass 让类只需声明字段，自动生成 __init__
 from enum import Enum                     # Enum 定义枚举类型，让级别判断更清晰
 
@@ -39,6 +47,7 @@ class LoopDetectionResult:
     message: str               # 警告/熔断文本，会被混入工具结果中让 LLM 读到
     fingerprint: str = ""      # 触发检测的调用指纹（仅在非 OK 时有意义，便于调试）
     count: int = 0             # 该指纹或总调用的出现次数
+    should_stop: bool = False  # Upgrade06：是否应触发 compaction（检测到严重循环时）
 
 
 @dataclass
@@ -56,6 +65,11 @@ class LoopDetector:
 
     # 全局总调用次数：从 reset() 之后开始计数，用于全局熔断检查
     total_calls: int = 0
+
+    # ── Upgrade06 新增：序列滑动窗口检测相关属性 ──────────────────────────────
+    call_sequence: list = field(default_factory=list)  # 最近 N 次工具调用的名称序列
+    SEQUENCE_WINDOW: int = 8   # 滑动窗口大小：保留最近 8 次调用
+    PATTERN_LEN: int = 4       # 检测长度 >= 4 的重复模式（A→B→A→B）
 
     def _make_fingerprint(self, tool_name: str, args: dict) -> str:
         """
@@ -103,6 +117,7 @@ class LoopDetector:
                 ),
                 fingerprint=fingerprint,
                 count=self.total_calls,
+                should_stop=True,  # Upgrade06：触发 compaction
             )
 
         # ── 更新指纹计数（滑动窗口内的同一指纹出现次数）────────────────
@@ -129,6 +144,18 @@ class LoopDetector:
                 if self.call_fingerprints[oldest_fp] <= 0:
                     del self.call_fingerprints[oldest_fp]
 
+        # ── Upgrade06 新增：序列滑动窗口检测 ───────────────────────────────────
+        # 把工具名追加到序列末尾
+        self.call_sequence.append(tool_name)
+        # 超出窗口大小，丢掉最早的那条
+        if len(self.call_sequence) > self.SEQUENCE_WINDOW:
+            self.call_sequence.pop(0)
+
+        # 检测 A→B→A→B 交替模式
+        pattern_result = self._detect_alternating_pattern()
+        if pattern_result is not None:
+            return pattern_result  # 检测到模式，返回对应告警级别
+
         # ── CRITICAL 阈值检查 ──────────────────────────────────────────
         if count >= CRITICAL_THRESHOLD:
             # 达到严重阈值：返回 CRITICAL，ToolRegistry 会执行工具但拼接严重警告
@@ -141,6 +168,7 @@ class LoopDetector:
                 ),
                 fingerprint=fingerprint,
                 count=count,
+                should_stop=True,  # Upgrade06：触发 compaction
             )
 
         # ── WARNING 阈值检查 ───────────────────────────────────────────
@@ -154,6 +182,7 @@ class LoopDetector:
                 ),
                 fingerprint=fingerprint,
                 count=count,
+                should_stop=False,
             )
 
         # ── 正常情况：未触发任何阈值 ──────────────────────────────────
@@ -162,7 +191,86 @@ class LoopDetector:
             message="",          # 正常时 message 为空，不影响工具结果
             fingerprint=fingerprint,
             count=count,
+            should_stop=False,
         )
+
+    # ── Upgrade06 新增：交替模式检测方法 ──────────────────────────────────────
+
+    def _detect_alternating_pattern(self) -> LoopDetectionResult | None:
+        """
+        检测调用序列中是否存在 A→B→A→B 式的交替循环模式。
+
+        检测逻辑：
+          取最近 PATTERN_LEN 次调用（默认 4），检查是否满足：
+            seq[0] == seq[2] and seq[1] == seq[3] and seq[0] != seq[1]
+          即：工具 A 调用完之后调用工具 B，B 之后又回到 A，A 之后又是 B——确认循环。
+
+        为什么 PATTERN_LEN=4 而不是 2（连续相同）？
+          连续相同已经由指纹检测处理了。
+          这里专门处理「看起来在做不同事，但其实在绕圈」的情况，
+          比如 file_reader → memory_save → file_reader → memory_save，
+          每次工具都不同，但序列在重复。
+
+        返回 LoopDetectionResult（CRITICAL 级别）或 None（没有模式）。
+        """
+        seq = self.call_sequence  # 当前滑动窗口内的调用序列
+
+        if len(seq) < self.PATTERN_LEN:
+            return None  # 序列还不够长，无法判断，直接返回 None
+
+        # 取最后 PATTERN_LEN 个调用
+        window = seq[-self.PATTERN_LEN:]   # 例如 ["file_reader", "memory_save", "file_reader", "memory_save"]
+
+        # 检查 A→B→A→B 模式：奇数位置都相同，偶数位置都相同，且 A ≠ B
+        a = window[0]   # 第一个工具名（A）
+        b = window[1]   # 第二个工具名（B）
+
+        if a == b:
+            return None  # A 和 B 相同，是连续相同调用，由指纹检测处理，这里不管
+
+        # 检查窗口里是否满足 A B A B 模式
+        is_alternating = all(
+            (window[i] == a if i % 2 == 0 else window[i] == b)  # 偶数位 = A，奇数位 = B
+            for i in range(self.PATTERN_LEN)
+        )
+
+        if is_alternating:
+            # 检测到交替循环：日志落盘 + 返回 CRITICAL 结果
+            self._log_pattern(a, b, window)    # 写入 data/loop_logs.jsonl
+            return LoopDetectionResult(
+                level=LoopLevel.CRITICAL,
+                message=(
+                    f"检测到交替循环模式：{a} → {b} → {a} → {b}，"
+                    f"共 {self.PATTERN_LEN} 次，可能陷入无效循环。"
+                ),
+                fingerprint=f"{a}→{b}→{a}→{b}",
+                count=self.PATTERN_LEN,
+                should_stop=True   # 触发 compaction（调用方检查此字段）
+            )
+
+        return None  # 没有交替模式，返回 None
+
+    def _log_pattern(self, tool_a: str, tool_b: str, sequence: list[str]) -> None:
+        """
+        把循环模式检测记录写入 data/loop_logs.jsonl（每行一条 JSON）。
+        用于离线分析 Agent 行为，找出常见的循环场景并优化 Prompt。
+        """
+        # 确定日志目录：项目根目录下的 data/ 文件夹
+        # __file__ 是当前文件路径，.parent.parent 是项目根目录
+        log_dir = Path(__file__).parent.parent / "data"
+        log_dir.mkdir(exist_ok=True)  # data/ 不存在时自动创建
+
+        log_path = log_dir / "loop_logs.jsonl"  # jsonl 格式：每行是独立的 JSON 对象
+
+        record = {
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),  # 记录时间
+            "pattern": f"{tool_a}→{tool_b}→{tool_a}→{tool_b}",  # 模式描述
+            "sequence": sequence,  # 完整的滑动窗口序列，便于上下文分析
+        }
+
+        # 追加写入，不覆盖历史
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")  # 每行一条 JSON
 
     def reset(self):
         """
@@ -172,3 +280,4 @@ class LoopDetector:
         self.call_history.clear()       # 清空调用历史列表
         self.call_fingerprints.clear()  # 清空指纹计数字典
         self.total_calls = 0            # 重置总调用计数为 0
+        self.call_sequence.clear()      # Upgrade06：清空调用序列

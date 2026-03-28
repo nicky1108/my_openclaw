@@ -1,61 +1,125 @@
 """
 tools/memory.py — 记忆工具（memory_write / memory_search）
-职责：把 core.memory_store 的函数包装成 ToolRegistry 可注册的 handler 格式
-handler 签名统一为：handler(args: dict, base_dir: str) -> str
+
+Upgrade04 修改：
+- memory_search 的返回值新增了 "created"（写入日期）字段
+- 工具的 input schema 和 handler 签名保持不变，对 Agent 和用户完全透明
+- 内部调用 core/memory_store.py 的接口不变（两个函数名称和参数均未变）
 """
 
-import json  # 用于把返回结果 dict 序列化为 JSON 字符串，方便 LLM 读取
-
-# 从核心模块引入实际的存储逻辑
-from core.memory_store import memory_write, memory_search
+from core.memory_store import memory_write, memory_search  # 存储层函数
 
 
-def memory_write_handler(args: dict, base_dir: str) -> str:
+# ── 工具 Schema（告诉 LLM 工具怎么用）─────────────────────────────────
+
+MEMORY_WRITE_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "memory_write",
+        "description": (
+            "把一条重要信息写入长期记忆。"
+            "适用于用户告知的个人信息、偏好、重要事实、任务进展等值得跨会话记住的内容。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "category": {
+                    "type": "string",
+                    "description": "记忆分类，只用以下几种：user_info（用户信息）、preference（偏好）、fact（事实）、task（任务/进展）",
+                },
+                "content": {
+                    "type": "string",
+                    "description": "记忆内容，一句话简洁描述，不超过 100 字",
+                },
+            },
+            "required": ["category", "content"],
+        },
+    },
+}
+
+MEMORY_SEARCH_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "memory_search",
+        "description": (
+            "在长期记忆中搜索与关键词相关的信息。"
+            "当用户询问「我之前说过…」「你还记得…」或需要历史背景时调用。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "keyword": {
+                    "type": "string",
+                    "description": "搜索关键词，尽量具体（如人名、事件名、偏好描述）",
+                },
+            },
+            "required": ["keyword"],
+        },
+    },
+}
+
+
+# ── 工具 Handler（实际执行逻辑）─────────────────────────────────────────
+
+async def handle_memory_write(args: dict) -> str:
     """
-    memory_write 工具的 handler。
-    把用户希望记住的信息写入本地记忆文件。
+    memory_write 工具执行函数（Upgrade01 已改为 async def）。
 
-    LLM 传入的 args 示例：
-        {"content": "用户喜欢 Python", "category": "user_preference"}
-        {"content": "项目名是 my_openclaw"}   ← category 可省略
+    参数：
+        args: LLM 传来的参数字典，包含 category 和 content
+
+    返回：
+        执行结果字符串，直接作为工具结果返回给 LLM
     """
-    # 从 args 中取 content，strip() 去掉首尾空白
-    content = args.get("content", "").strip()
+    category = args.get("category", "fact")           # 从 LLM 参数中取分类
+    content  = args.get("content", "").strip()        # 从 LLM 参数中取内容，去首尾空白
 
-    # content 是必填字段，缺失时直接返回错误提示
     if not content:
-        return "错误：memory_write 需要 content 参数（要记录的内容）"
+        return "错误：content 不能为空"  # 空内容不写入，返回错误提示给 LLM
 
-    # category 是可选字段，缺失时 memory_write 内部默认用 "general"
-    category = args.get("category", "general")
+    success = memory_write(category, content)  # 调用存储层写入记忆
 
-    # 调用核心模块写入记忆，拿到结果 dict
-    result = memory_write(content=content, category=category)
-
-    # 把 dict 序列化为格式化 JSON 字符串返回给 LLM
-    # ensure_ascii=False：中文直接显示，不转转义序列
-    return json.dumps(result, ensure_ascii=False, indent=2)
+    if success:
+        return f"记忆已写入：[{category}] {content}"  # 成功提示，让 LLM 知道写入完成
+    else:
+        return "记忆写入失败，请稍后重试"
 
 
-def memory_search_handler(args: dict, base_dir: str) -> str:
+async def handle_memory_search(args: dict) -> str:
     """
-    memory_search 工具的 handler。
-    在已存储的记忆中搜索关键词，返回匹配结果。
+    memory_search 工具执行函数（Upgrade01 已改为 async def）。
 
-    LLM 传入的 args 示例：
-        {"query": "Python"}
-        {"query": "项目", "limit": 3}
+    参数：
+        args: LLM 传来的参数字典，包含 keyword
+
+    返回：
+        执行结果字符串，包含所有匹配记忆的格式化列表
+        无结果时返回「未找到相关记忆」提示，让 LLM 知道没有历史背景
     """
-    # query 是必填字段
-    query = args.get("query", "").strip()
-    if not query:
-        return "错误：memory_search 需要 query 参数（搜索关键词）"
+    keyword = args.get("keyword", "").strip()  # 从 LLM 参数中取关键词
 
-    # limit 是可选字段，默认 5
-    limit = args.get("limit", 5)
+    if not keyword:
+        return "错误：keyword 不能为空"
 
-    # 调用核心模块执行搜索
-    result = memory_search(query=query, limit=limit)
+    results = memory_search(keyword, top_k=5)  # 调用存储层，最多返回 5 条
 
-    # 序列化为 JSON 字符串返回
-    return json.dumps(result, ensure_ascii=False, indent=2)
+    if not results:
+        return f"未找到与「{keyword}」相关的记忆。"  # 明确告知 LLM 没有历史记录
+
+    # 格式化返回：每条记忆一行，格式 [分类] 内容（附写入日期）
+    lines = [
+        f"- [{item['category']}] {item['content']}"
+        + (f"（{item['created']}）" if item.get("created") else "")
+        for item in results
+    ]
+    return "找到以下相关记忆：\n" + "\n".join(lines)
+
+
+# ── 工具注册信息（供 ToolRegistry 使用）────────────────────────────────
+
+SKILL_TOOL_SCHEMAS = [MEMORY_WRITE_SCHEMA, MEMORY_SEARCH_SCHEMA]
+
+SKILL_HANDLERS = {
+    "memory_write":  handle_memory_write,
+    "memory_search": handle_memory_search,
+}

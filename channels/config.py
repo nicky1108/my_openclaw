@@ -197,3 +197,61 @@ def load_channel_configs(yaml_path: str = "channels.yaml") -> list:
             print(f"[ChannelConfig] 跳过已禁用的渠道: {config.display_name}")
 
     return configs
+
+
+# -- 自动扫描注册（Upgrade 08 #28）-------------------------------------------------
+
+def auto_register_adapters(channels_dir: str = "channels") -> None:
+    """
+    自动扫描 channels/ 目录下所有 *.py 文件，import 后含 CHANNEL_TYPE 的类自动注册。
+
+    原理：
+      1. glob 扫描 channels/*.py（跳过 __init__、base、types、config 及备份文件）
+      2. 用 importlib 动态 import 每个模块
+      3. 遍历模块属性，找到含 CHANNEL_TYPE 且未注册的类，调用 ChannelRegistry.register()
+
+    好处：
+      - 不再需要在 server.py 里手动 `import channels.dingtalk`
+      - 新增渠道只需在 channels/ 下新建 py 文件，重启自动发现
+      - 热重载时重新扫描，新增渠道无需重启即可识别
+    """
+    import glob                                    # 文件模式匹配（扫描 *.py 文件）
+    import importlib.util                          # 动态模块加载（按文件路径 import）
+    import inspect                                 # 类型检查（判断是否是类）
+    import os                                      # 路径操作（提取文件名）
+
+    # 跳过这些文件（框架文件，不是 Adapter 实现）
+    _SKIP_FILES = {"__init__.py", "base.py", "types.py", "config.py"}
+
+    py_files = glob.glob(os.path.join(channels_dir, "*.py"))  # 扫描目录下所有 .py 文件
+    for py_path in py_files:
+        filename = os.path.basename(py_path)       # 取文件名（不含目录前缀）
+        if filename in _SKIP_FILES:
+            continue                               # 跳过框架文件
+        if "bak" in filename:
+            continue                               # 跳过备份文件（如 dingtalk_up07bak.py）
+
+        module_name = f"channels.{filename[:-3]}"  # 去掉 .py 后缀，构造模块名
+        try:
+            spec = importlib.util.spec_from_file_location(module_name, py_path)  # 按文件路径创建模块规格
+            module = importlib.util.module_from_spec(spec)  # 创建空模块对象
+            spec.loader.exec_module(module)        # 执行模块顶层代码（即 import 该模块）
+        except Exception as e:
+            import logging
+            logging.getLogger(__name__).warning(f"[ChannelRegistry] import {py_path} 失败：{e}")
+            continue                               # import 失败跳过，不影响其他模块
+
+        # 遍历模块所有属性，找到含 CHANNEL_TYPE 的类
+        for attr_name in dir(module):
+            attr = getattr(module, attr_name)      # 取属性值
+            if (
+                inspect.isclass(attr)              # 是类
+                and hasattr(attr, "CHANNEL_TYPE")  # 有 CHANNEL_TYPE 属性
+                and attr.CHANNEL_TYPE              # CHANNEL_TYPE 非空
+                and attr.CHANNEL_TYPE not in ChannelRegistry.list_types()  # 还未注册
+            ):
+                ChannelRegistry.register(attr)     # 自动注册到注册中心
+                import logging
+                logging.getLogger(__name__).info(
+                    f"[ChannelRegistry] 自动注册：{attr.__name__} (type={attr.CHANNEL_TYPE})"
+                )

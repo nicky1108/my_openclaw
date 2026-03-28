@@ -1,56 +1,51 @@
 """
-channels/types.py — 统一的渠道消息格式
-Step 15：定义 IncomingMessage（入站）和 OutgoingMessage（出站）两个数据类。
-
-设计原则：
-    不管消息来自钉钉、微信还是终端命令行，最终都转换成 IncomingMessage。
-    不管要发给哪个渠道，Gateway 统一生成 OutgoingMessage，由各 Adapter 转换成目标格式发出。
-    这样 Gateway 只处理一种消息格式，不需要关心底层渠道的差异。
+channels/types.py -- 渠道统一消息格式（Upgrade 08 #30）
+在 Step15 基础上扩展：
+  IncomingMessage 新增：message_id、is_group、timestamp、user_name
+  OutgoingMessage 新增：message_type（text/markdown/card）、reply_to_id
 """
 
-from dataclasses import dataclass, field   # dataclass：自动生成 __init__/__repr__，省去手写；field：设置字段默认值工厂
-from typing import Optional                # Optional[X] 表示值可以是 X 或 None
-import time                                # 用于生成消息时间戳
+from dataclasses import dataclass, field   # dataclass：自动生成 __init__/__repr__；field：设置默认值工厂
+from typing import Optional, Any           # Optional 表示可选值；Any 表示任意类型
+import time                                # 生成默认时间戳（Unix 秒）
 
+
+# -- 入站消息（渠道 -> Agent）----------------------------------------------------
 
 @dataclass
 class IncomingMessage:
     """
-    统一的入站消息格式。
-
-    无论来自钉钉、微信、Slack 还是命令行，所有渠道收到用户消息后，
-    都必须把消息转换成这个格式，然后传给 Gateway 处理。
-    这样 Gateway 只需要处理一种消息类型，不管来源是哪里。
+    任何渠道收到的消息，统一转换为此格式后交给 Gateway 处理。
+    统一格式的好处：Agent 不需要关心消息来自哪个渠道，只处理这个标准格式。
     """
+    channel_id: str                      # 渠道标识符（如 "dingtalk"、"terminal"），路由用
+    user_id: str                         # 发送者 ID（渠道内唯一，用于会话隔离）
+    text: str                            # 消息正文（纯文本，群聊 @前缀已被 Adapter 清理）
+    message_id: str = ""                 # 消息 ID（用于回复引用，渠道不提供时留空）
+    user_name: str = ""                  # 发送者昵称（展示用，可选）
+    is_group: bool = False               # 是否来自群聊（True=群聊，False=单聊/私信）
+    timestamp: float = field(            # 消息时间戳（Unix 秒），默认为当前时间
+        default_factory=time.time        # 用 default_factory 延迟求值，每次创建实例取当前时间
+    )
+    raw: Any = None                      # 原始消息对象（渠道 SDK 的原始数据，调试用）
 
-    # ── 必填字段 ────────────────────────────────────────────────────────────────
-    text: str           # 用户发送的文字内容，例如："帮我查北京天气"
-    user_id: str        # 用户在该渠道的唯一标识，例如钉钉的 sender.staffId 转成字符串
-    channel_id: str     # 渠道 ID，格式约定：平台名+英文冒号+平台内ID，例如 "dingtalk:123456"
-                        # 终端渠道固定用 "terminal"
 
-    # ── 可选字段 ────────────────────────────────────────────────────────────────
-    session_id: Optional[str] = None    # 会话 ID；不传时 Gateway 会用 channel_id:user_id 自动生成
-    username: Optional[str] = None      # 用户显示名（用于日志和调试）
-    timestamp: float = field(default_factory=time.time)  # 消息到达时间戳，默认取当前时间
-    raw: Optional[dict] = None          # 原始消息对象（调试用），例如钉钉的原始 Webhook 字典
-
+# -- 出站消息（Agent -> 渠道）----------------------------------------------------
 
 @dataclass
 class OutgoingMessage:
     """
-    统一的出站消息格式。
-
-    Gateway 处理完用户消息后，把 Agent 的回复封装成 OutgoingMessage，
-    再由对应渠道的 Adapter 把它转换成目标平台的格式（Telegram 消息、微信消息等）发出去。
+    Agent 要发给渠道的消息，渠道 Adapter 负责将此格式转换为渠道 API 调用。
+    message_type 驱动 Adapter 选择发送方式（纯文本/Markdown/交互卡片）。
     """
-
-    # ── 必填字段 ────────────────────────────────────────────────────────────────
-    text: str           # 要发送给用户的文字内容（Agent 的回复）
-    channel_id: str     # 目标渠道 ID（和 IncomingMessage.channel_id 一致，用于找到对应 Adapter）
-    user_id: str        # 目标用户 ID（Adapter 用它来找到要发给谁）
-    session_id: str     # 对应的会话 ID（与处理这条入站消息的 Session 保持一致）
-
-    # ── 可选字段（富文本支持，Adapter 按自身能力决定是否使用）──────────────────────
-    markdown: bool = False              # 是否把 text 渲染为 Markdown 格式（不是所有渠道都支持）
-    metadata: dict = field(default_factory=dict)  # 扩展字段，Adapter 可存放平台专属数据
+    channel_id: str                      # 目标渠道标识符（路由到哪个 Adapter）
+    user_id: str                         # 接收者 ID（渠道内唯一）
+    text: str                            # 消息正文（Agent 的回复内容）
+    message_type: str = "text"           # 消息类型：text / markdown / card（默认 text）
+    reply_to_id: str = ""                # 引用回复的消息 ID（为空则不引用）
+    card_actions: list = field(          # ActionCard 的按钮列表（message_type="card" 时有效）
+        default_factory=list             # 每项格式：{"title": "按钮文字", "value": "回传值"}
+    )
+    metadata: dict = field(              # 渠道特定的扩展参数（如钉钉的 groupConversationId）
+        default_factory=dict             # 默认空 dict，各 Adapter 按需填充
+    )

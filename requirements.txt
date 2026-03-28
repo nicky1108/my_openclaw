@@ -30,3 +30,12 @@ pyyaml
 
 # Step 16 新增：钉钉 Stream 模式依赖
 dingtalk-stream>=0.24.0
+
+# Upgrade 02 新增：token 计数库（为 Upgrade04 的记忆 flush 做准备）
+tiktoken>=0.7.0
+
+# Upgrade 05 新增：系统密钥链适配器（跨平台 API Key 安全存储）
+keyring>=24.0.0
+
+# Upgrade 07 新增：文件系统监听（Skill 热加载，跨平台 FSEvents/inotify/ReadDirectoryChanges）
+watchdog>=4.0.0
