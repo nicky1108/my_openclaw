@@ -17,9 +17,10 @@ Upgrade 07：
   2. run() 方法开头新增斜杠命令识别逻辑
 """
 
-import asyncio  # 并发执行多个工具调用
+import asyncio  # 并发执行多个工具调用；asyncio.gather / asyncio.Semaphore 均来自这里
 import re       # 正则表达式，用于过滤思考标签
 import inspect  # 运行时判断函数是否是 async 函数
+import logging  # 标准日志库，用于并发工具执行的可观测性日志（Upgrade18 新增）
 from typing import AsyncIterator  # 类型注解：stream_turn 返回异步迭代器
 
 from core.tool_registry import ToolRegistry  # 工具注册表，执行工具并做循环检测
@@ -27,6 +28,11 @@ from core.llm_client import LLMClient        # LLM 客户端，向大模型发�
 from core.tool_parser import ToolParser      # 工具调用解析器（Upgrade02 升级为解析 tool_calls dict）
 from core.prompt_builder import PromptBuilder  # Upgrade02 新增：构建 tools 参数
 from core.compactor import compact_messages, needs_compaction  # Upgrade10 新增：对话历史压缩
+from core.config_loader import load_config   # Upgrade18 新增：从 config.json 读取并发度配置
+
+# 模块级 logger，用于记录工具并发执行的开始/完成日志
+# 为什么用模块级：多个 Agent 实例共享同一 logger，避免每次创建实例都新建 logger
+_logger = logging.getLogger(__name__)
 
 # 最大执行轮数：一次用户消息最多触发 LLM 调用 10 轮
 # 防止 LLM 一直输出工具调用但永不给出最终回复（行为异常）
@@ -98,6 +104,19 @@ class Agent:
         self.tool_parser = tool_parser       # 存储工具解析器引用
         self.prompt_builder = prompt_builder # Upgrade02 新增：存储 PromptBuilder 引用
         self._skill_loader = skill_loader    # Upgrade07 新增：存储 SkillLoader 引用（用于斜杠命令）
+
+        # ── Upgrade18 新增：读取最大并发工具数量 ────────────────────────────
+        # 从 config.json 读取 max_concurrent_tools，不存在时默认 5
+        # 为什么在 __init__ 读取而不是每次调用时读：配置启动时固定，无需每次 I/O
+        _cfg = load_config()  # config_loader 已是单例，多次调用不重复读磁盘
+        _max_concurrent: int = _cfg.get("max_concurrent_tools", 5)  # 读取并发度，默认 5
+
+        # asyncio.Semaphore：作为实例变量，跨多次工具调用共享同一个信号量
+        # 为什么必须是实例变量而非局部变量：每次局部新建 Semaphore 等于每次都是新的"5通行证"
+        # 计数不共享，并发限制形同虚设；实例变量才能在整个 Agent 生命周期内持续限流
+        self._tool_sem = asyncio.Semaphore(_max_concurrent)
+
+        _logger.info(f"[agent] 并发工具执行初始化：max_concurrent_tools={_max_concurrent}")
 
     @staticmethod
     async def _invoke_callback(callback, *args) -> None:
@@ -236,15 +255,47 @@ class Agent:
                 # 没有工具调用 -> LLM 直接给出文字回复，本轮结束
                 return assistant_message.get("content", "")
 
-            # 有工具调用 -> 使用 asyncio.gather 并发执行所有工具
-            # Upgrade02：用 tc.args（而非旧的 tc.params），与新 ToolCall 数据结构对齐
-            tasks = [
-                self.registry.execute(tc.name, tc.args)
-                for tc in parse_result.tool_calls
-            ]
+            # ── Upgrade18：并发执行工具调用（带 Semaphore 限流 + 日志）───────────────
 
-            # asyncio.gather：并发执行所有工具，等全部完成后返回结果列表
-            results = await asyncio.gather(*tasks)
+            async def _run_one_tool_run(tc) -> str:
+                """
+                执行单个工具调用（run() 方法专用），Semaphore 限流。
+                async with self._tool_sem 表示：拿到信号量才能运行；
+                信号量满了就等，有空位再继续，防止大批工具同时发请求。
+                """
+                tool_name = tc.name  # 工具名，用于日志记录
+                async with self._tool_sem:   # 进入限流区：最多 max_concurrent_tools 个工具同时执行
+                    _logger.debug(f"[tool_runner] 开始执行工具：{tool_name}")  # 工具开始时记录，可观察并发
+                    start_time = asyncio.get_event_loop().time()  # 记录开始时间，计算耗时
+                    # Upgrade21：注入 llm_client 和 tool_registry 到 context，供 spawn_agent 使用
+                    context = self.registry.get_context()  # 获取当前 context（可能已有 channel_adapter 等）
+                    context["llm_client"] = self.llm_client  # 注入 LLM 客户端，供子代理创建时使用
+                    context["tool_registry"] = self.registry  # 注入工具注册表，供子代理共享工具
+                    self.registry.set_context(context)  # 更新 context
+                    result = await self.registry.execute(tc.name, tc.args)  # 调用注册表执行工具
+                    elapsed = asyncio.get_event_loop().time() - start_time  # 计算执行耗时
+                    _logger.debug(f"[tool_runner] 工具完成：{tool_name}，耗时 {elapsed:.2f}s")  # 完成时记录耗时
+                    return result  # 返回工具结果字符串
+
+            # asyncio.gather 并发提交所有工具任务
+            # return_exceptions=True：某个工具出错不中断整体，异常对象作为结果返回
+            # 这样 LLM 能看到哪个工具失败，可在下一轮重试，而不是整轮崩掉
+            raw_results = await asyncio.gather(
+                *[_run_one_tool_run(tc) for tc in parse_result.tool_calls],
+                return_exceptions=True,  # 异常不中断整体，以异常对象形式出现在结果列表中
+            )
+
+            # 把异常结果转为可读错误字符串，正常结果直接保留
+            results = []
+            for i, r in enumerate(raw_results):
+                if isinstance(r, BaseException):
+                    # 工具出错：转成友好错误字符串，让 LLM 能理解哪个工具出错了
+                    tc = parse_result.tool_calls[i]  # 取对应的 ToolCall 对象
+                    error_msg = f"[{tc.name}] 执行异常：{type(r).__name__}: {r}"  # 构建错误消息
+                    _logger.error(f"[tool_runner] {error_msg}")  # 记录到日志供排查
+                    results.append(error_msg)  # 错误消息作为工具结果返回给 LLM
+                else:
+                    results.append(r)  # 正常结果直接追加
 
             # Upgrade02：工具结果消息改为标准 OpenAI tool role 格式
             # 每个工具调用对应一条 {"role": "tool", "tool_call_id": "...", "content": "..."}
@@ -384,12 +435,45 @@ class Agent:
             # 解析 tool_calls（统一用 ToolParser 解析，获取 ToolCall 对象列表）
             parse_result = self.tool_parser.parse(assistant_msg)
 
-            # 并发执行所有工具（asyncio.gather，Upgrade01 已支持）
-            tasks = [
-                self.registry.execute(tc.name, tc.args)
-                for tc in parse_result.tool_calls
-            ]
-            results = await asyncio.gather(*tasks)   # 等所有工具执行完成
+            # ── Upgrade18：并发执行所有工具（带 Semaphore 限流 + 日志）────────────────
+
+            async def _run_one_tool_stream(tc) -> str:
+                """
+                执行单个工具调用（stream_turn 方法专用），Semaphore 限流。
+                与 run() 里的 _run_one_tool_run 逻辑相同，单独定义避免闭包嵌套混乱。
+                """
+                tool_name = tc.name  # 工具名，用于日志记录
+                async with self._tool_sem:   # 进入限流区：最多 max_concurrent_tools 个工具同时执行
+                    _logger.debug(f"[tool_runner] 开始执行工具：{tool_name}")  # 工具开始时记录
+                    start_time = asyncio.get_event_loop().time()  # 记录开始时间
+                    # Upgrade21：注入 llm_client 和 tool_registry 到 context，供 spawn_agent 使用
+                    context = self.registry.get_context()  # 获取当前 context
+                    context["llm_client"] = self.llm_client  # 注入 LLM 客户端
+                    context["tool_registry"] = self.registry  # 注入工具注册表
+                    self.registry.set_context(context)  # 更新 context
+                    result = await self.registry.execute(tc.name, tc.args)  # 调用注册表执行工具
+                    elapsed = asyncio.get_event_loop().time() - start_time  # 计算执行耗时
+                    _logger.debug(f"[tool_runner] 工具完成：{tool_name}，耗时 {elapsed:.2f}s")  # 完成时记录
+                    return result  # 返回工具结果字符串
+
+            # asyncio.gather 并发提交所有工具任务
+            # return_exceptions=True：某个工具出错不中断整体，其他工具结果正常返回
+            raw_results = await asyncio.gather(
+                *[_run_one_tool_stream(tc) for tc in parse_result.tool_calls],
+                return_exceptions=True,  # 异常不中断整体，以异常对象形式出现在结果列表中
+            )
+
+            # 把异常结果转为可读错误字符串，正常结果直接保留
+            results = []
+            for i, r in enumerate(raw_results):
+                if isinstance(r, BaseException):
+                    # 工具出错：转成友好错误字符串，让 LLM 理解哪个工具出错了
+                    tc = parse_result.tool_calls[i]  # 取对应的 ToolCall 对象
+                    error_msg = f"[{tc.name}] 执行异常：{type(r).__name__}: {r}"  # 构建错误消息
+                    _logger.error(f"[tool_runner] {error_msg}")  # 记录到日志供排查
+                    results.append(error_msg)  # 错误消息作为工具结果返回给 LLM
+                else:
+                    results.append(r)  # 正常结果直接追加
 
             # 把工具结果追加到 messages，通知前端工具完成
             for tc, result in zip(parse_result.tool_calls, results):

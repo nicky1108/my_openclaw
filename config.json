@@ -57,5 +57,6 @@
     ],
     "max_retries_per_provider": 2,
     "retry_delay_seconds": 1.0
-  }
+  },
+  "max_concurrent_tools": 5
 }

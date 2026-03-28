@@ -40,6 +40,9 @@ class ToolRegistry:
         # Upgrade02 新增：工具参数信息字典，每个 value 是 ToolParam 列表
         self._param_defs: dict[str, list[ToolParam]] = {}
 
+        # Upgrade21 新增：完整 JSON Schema 字典，用于复杂参数校验（如嵌套数组/对象）
+        self._json_schemas: dict[str, dict | None] = {}
+
         # 重复调用检测器实例，随 ToolRegistry 存活
         # Agent 在每轮新对话开始时通过 reset_loop_detector() 清空其状态
         self._loop_detector = LoopDetector()
@@ -58,6 +61,7 @@ class ToolRegistry:
         base_dir: str = "",
         description: str = "",
         parameters: list[dict] | None = None,
+        json_schema: dict | None = None,  # Upgrade21 新增：完整的 JSON Schema 用于参数校验
     ) -> None:
         """
         注册一个工具到注册表。
@@ -69,10 +73,17 @@ class ToolRegistry:
             description: 工具用途描述（Upgrade02 新增，供 function calling 使用）
             parameters:  参数定义列表（Upgrade02 新增），每项格式：
                          {"name": "...", "type": "string", "description": "...", "required": True}
+            json_schema: Upgrade21 新增：完整的 JSON Schema 对象，用于复杂参数校验（如嵌套数组/对象）
         """
         self._tools[name] = handler       # 把 handler 存入工具字典
         self._base_dirs[name] = base_dir  # 记录该工具对应的 base_dir
         self._descriptions[name] = description  # 存储工具描述
+
+        # Upgrade21：如果提供了完整的 json_schema，直接存储用于校验
+        if json_schema:
+            self._json_schemas[name] = json_schema
+        else:
+            self._json_schemas[name] = None  # 没有完整 schema，使用简化版校验
 
         # 解析 parameters 列表，转为 ToolParam 对象列表存储
         if parameters:
@@ -148,36 +159,13 @@ class ToolRegistry:
             return f"错误：未知工具 '{name}'，已注册的工具：{list(self._tools.keys())}"
 
         # ── Upgrade 12 新增：参数校验 ─────────────────────────────────────────────
-        # 从已存储的 _param_defs 动态构建 JSON Schema，然后用 jsonschema 校验
-        params = self._param_defs.get(name, [])
-        if params:
-            # 把 ToolParam 列表转为标准 JSON Schema
-            type_mapping = {
-                "str": "string", "string": "string",
-                "int": "integer", "integer": "integer",
-                "float": "number", "number": "number",
-                "bool": "boolean", "boolean": "boolean",
-            }
-            properties = {}
-            required = []
-            for p in params:
-                properties[p.name] = {
-                    "type": type_mapping.get(p.type, "string"),
-                    "description": p.description,
-                }
-                if getattr(p, "required", True):
-                    required.append(p.name)
-
-            schema = {
-                "type": "object",
-                "properties": properties,
-                "required": required,
-            }
-
+        # Upgrade21 修改：优先使用完整的 JSON Schema（如果注册时提供了），支持嵌套数组/对象
+        full_schema = self._json_schemas.get(name)
+        if full_schema:
+            # 使用注册时提供的完整 JSON Schema 进行校验（支持嵌套结构）
             try:
-                jsonschema.validate(instance=args, schema=schema)
+                jsonschema.validate(instance=args, schema=full_schema)
             except JSONSchemaValidationError as e:
-                # 把 jsonschema 的技术性错误转成对 LLM 友好的中文消息
                 field_path = " → ".join(str(p) for p in e.absolute_path) if e.absolute_path else "（根节点）"
                 return (
                     f"工具 '{name}' 参数校验失败：\n"
@@ -185,6 +173,44 @@ class ToolRegistry:
                     f"  错误原因：{e.message}\n"
                     f"\n请参考工具的参数说明，修正后重新调用。"
                 )
+        else:
+            # 回退到简化版校验（从 _param_defs 动态构建 JSON Schema）
+            params = self._param_defs.get(name, [])
+            if params:
+                # 把 ToolParam 列表转为标准 JSON Schema
+                type_mapping = {
+                    "str": "string", "string": "string",
+                    "int": "integer", "integer": "integer",
+                    "float": "number", "number": "number",
+                    "bool": "boolean", "boolean": "boolean",
+                }
+                properties = {}
+                required = []
+                for p in params:
+                    properties[p.name] = {
+                        "type": type_mapping.get(p.type, "string"),
+                        "description": p.description,
+                    }
+                    if getattr(p, "required", True):
+                        required.append(p.name)
+
+                schema = {
+                    "type": "object",
+                    "properties": properties,
+                    "required": required,
+                }
+
+                try:
+                    jsonschema.validate(instance=args, schema=schema)
+                except JSONSchemaValidationError as e:
+                    # 把 jsonschema 的技术性错误转成对 LLM 友好的中文消息
+                    field_path = " → ".join(str(p) for p in e.absolute_path) if e.absolute_path else "（根节点）"
+                    return (
+                        f"工具 '{name}' 参数校验失败：\n"
+                        f"  字段路径：{field_path}\n"
+                        f"  错误原因：{e.message}\n"
+                        f"\n请参考工具的参数说明，修正后重新调用。"
+                    )
         # ── 参数校验结束 ───────────────────────────────────────────────────────────
 
         # ── 取出 handler 和对应的 base_dir，准备执行 ────────────────────────
@@ -254,3 +280,48 @@ class ToolRegistry:
     def get_context(self) -> dict:
         """获取当前会话的上下文信息。"""
         return self._context
+
+    # ── Upgrade21 新增：获取所有工具 schema（供子代理使用）──────────────────────────
+
+    def get_all_schemas(self) -> list[dict]:
+        """
+        返回所有已注册工具的 JSON Schema 格式定义列表。
+        供子代理（SubAgentRunner）获取可用工具列表。
+
+        返回格式为 OpenAI function calling 格式：
+        [{"type": "function", "function": {"name": "...", "description": "...", "parameters": {...}}}]
+        """
+        schemas = []
+        for name in self._tools:
+            params = self._param_defs.get(name, [])
+            # 构建 parameters 的 properties 和 required
+            properties = {}
+            required = []
+            type_mapping = {
+                "str": "string", "string": "string",
+                "int": "integer", "integer": "integer",
+                "float": "number", "number": "number",
+                "bool": "boolean", "boolean": "boolean",
+            }
+            for p in params:
+                properties[p.name] = {
+                    "type": type_mapping.get(p.type, "string"),
+                    "description": p.description,
+                }
+                if getattr(p, "required", True):
+                    required.append(p.name)
+
+            schema = {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": self._descriptions.get(name, ""),
+                    "parameters": {
+                        "type": "object",
+                        "properties": properties,
+                        "required": required,
+                    } if properties else {"type": "object", "properties": {}},
+                },
+            }
+            schemas.append(schema)
+        return schemas

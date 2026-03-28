@@ -45,3 +45,10 @@ jsonschema>=4.0.0
 
 # Upgrade 14 新增：chromadb 向量数据库
 chromadb>=0.4.0
+
+# Upgrade 17 新增：网络搜索 + 网页内容获取工具依赖
+ddgs>=9.0.0                 # web_search 工具：DuckDuckGo 搜索（原 duckduckgo_search，v9+ 改名）
+html2text>=2020.1.16       # web_fetch 工具：HTML 转 Markdown（httpx 已在文件头部 pinned）
+
+# Upgrade 20 新增：定时任务调度器（asyncio 兼容，支持 cron/interval/once 三种触发模式）
+apscheduler>=3.10.0

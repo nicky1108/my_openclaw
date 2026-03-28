@@ -58,6 +58,12 @@ from tools.file_writer import write_file_handler     # 文件写入工具
 from tools.shell_runner import run_shell_handler, trust_command_handler  # Shell 执行 + 信任命令
 from tools.memory import handle_memory_write, handle_memory_search, handle_memory_summary_update  # 长期记忆读写 + 摘要更新
 from tools.send_card import SKILL_HANDLERS as send_card_handlers, SKILL_TOOL_SCHEMAS as send_card_schemas  # Upgrade16：发送卡片工具
+from tools.web_search import SKILL_HANDLERS as web_search_handlers, SKILL_TOOL_SCHEMAS as web_search_schemas  # Upgrade17：网络搜索工具（DuckDuckGo，无需 API Key）
+from tools.web_fetch import SKILL_HANDLERS as web_fetch_handlers, SKILL_TOOL_SCHEMAS as web_fetch_schemas    # Upgrade17：网页内容获取工具（HTML→Markdown，内置 SSRF 防护）
+from tools.edit import SKILL_HANDLERS as edit_handlers, SKILL_TOOL_SCHEMAS as edit_schemas                  # Upgrade17：精准文件字符串替换工具
+from tools.cron_tools import SKILL_HANDLERS as cron_handlers, SKILL_TOOL_SCHEMAS as cron_schemas           # Upgrade20：定时任务工具（schedule_task / list_tasks / cancel_task）
+from tools.spawn_tools import SKILL_HANDLERS as spawn_handlers, SKILL_TOOL_SCHEMAS as spawn_schemas         # Upgrade21：子代理工具（spawn_agent / spawn_agents_parallel）
+from core.cron_manager import cron_manager                                                                 # Upgrade20：定时任务管理器（全局单例）
 
 # 项目根目录绝对路径（作为文件工具和 shell 工具的安全边界）
 BASE_DIR = Path(__file__).parent
@@ -127,12 +133,19 @@ def build_registry() -> ToolRegistry:
     )
 
     # run_shell 工具：执行 shell 命令（仅限白名单命令，防止命令注入）
+    # Upgrade17：新增 workdir（指定工作目录）和 background（后台运行）两个参数
     registry.register(
         "run_shell", run_shell_handler, base_dir=BASE_DIR,
-        description="执行 shell 命令（仅限白名单命令）",
+        description=(
+            "执行 shell 命令（仅限白名单命令，防止命令注入）。"
+            "workdir 参数可指定命令运行目录（默认继承当前目录）；"
+            "background=true 时后台运行，立即返回进程 PID，不等待结束。"
+        ),
         parameters=[
             {"name": "command", "type": "string", "description": "命令字符串", "required": True},
-            {"name": "cwd", "type": "string", "description": "工作目录（可选）", "required": False},
+            {"name": "workdir", "type": "string", "description": "命令运行的工作目录（相对或绝对路径，默认继承当前目录）", "required": False},
+            {"name": "background", "type": "boolean", "description": "设为 true 时后台运行，立即返回进程 PID；默认 false（等待命令结束）", "required": False},
+            {"name": "explanation", "type": "string", "description": "命令用途说明（用于审批弹窗显示）", "required": False},
         ],
     )
 
@@ -203,6 +216,60 @@ def build_registry() -> ToolRegistry:
         description=send_card_schema.get("description", ""),
         parameters=send_card_parameters,
     )
+
+    # ── Upgrade17 新增：注册工具公共函数（从 schema 中提取 description 和 parameters）──
+    # Upgrade21 修改：同时传递完整的 JSON Schema，支持嵌套数组/对象的参数校验
+    def _register_from_schema(tool_name, handler, schema_list):
+        """
+        通用注册函数：从 SKILL_TOOL_SCHEMAS 列表中提取第一个 schema 的 description 和 parameters，
+        自动转换格式后注册到 ToolRegistry。
+        与 send_card 的注册逻辑保持一致，减少重复代码。
+        Upgrade21：同时传递完整的 JSON Schema，支持复杂参数类型（嵌套数组/对象）的校验。
+        """
+        schema = schema_list[0]  # 取第一个（也是唯一一个）schema
+        props = schema.get("parameters", {}).get("properties", {})       # 取参数属性字典
+        required_fields = schema.get("parameters", {}).get("required", [])  # 取必填字段列表
+        # 把 JSON Schema properties 转为 ToolRegistry 的 list[dict] 格式
+        params = [
+            {
+                "name": name,                              # 参数名
+                "type": prop.get("type", "string"),        # 参数类型
+                "description": prop.get("description", ""),  # 参数描述
+                "required": name in required_fields,       # 是否必填
+            }
+            for name, prop in props.items()
+        ]
+        # Upgrade21：提取完整的 parameters 对象作为 JSON Schema
+        full_json_schema = schema.get("parameters", {"type": "object", "properties": {}})
+        registry.register(
+            tool_name, handler, base_dir="",
+            description=schema.get("description", ""),    # 工具描述
+            parameters=params,                             # 参数列表（简化版，供 get_definitions 使用）
+            json_schema=full_json_schema,                  # Upgrade21：完整的 JSON Schema，用于参数校验
+        )
+
+    # 注册 web_search：通过 DuckDuckGo 搜索实时信息（无需 API Key）
+    _register_from_schema("web_search", web_search_handlers["web_search"], web_search_schemas)
+
+    # 注册 web_fetch：获取指定 URL 的网页内容，转为 Markdown（内置 SSRF 防护）
+    _register_from_schema("web_fetch", web_fetch_handlers["web_fetch"], web_fetch_schemas)
+
+    # 注册 edit：精准文件字符串替换（old_str 唯一性检查，比 write_file 更安全）
+    _register_from_schema("edit", edit_handlers["edit"], edit_schemas)
+
+    # ── Upgrade20 新增：注册定时任务工具（schedule_task / list_tasks / cancel_task）──
+    # 遍历 cron_tools 的所有 schema，逐个注册到 ToolRegistry
+    for cron_schema in cron_schemas:
+        cron_tool_name = cron_schema["name"]                   # 工具名（如 schedule_task）
+        cron_handler = cron_handlers[cron_tool_name]           # 对应的处理函数
+        _register_from_schema(cron_tool_name, cron_handler, [cron_schema])  # 复用通用注册函数
+
+    # ── Upgrade21 新增：注册子代理工具（spawn_agent / spawn_agents_parallel）──
+    # 遍历 spawn_tools 的所有 schema，逐个注册到 ToolRegistry
+    for spawn_schema in spawn_schemas:
+        spawn_tool_name = spawn_schema["name"]                 # 工具名（如 spawn_agent）
+        spawn_handler = spawn_handlers[spawn_tool_name]        # 对应的处理函数
+        _register_from_schema(spawn_tool_name, spawn_handler, [spawn_schema])  # 复用通用注册函数
 
     return registry
 
@@ -286,7 +353,70 @@ def build_base_system_prompt() -> str:
 3. 结合记忆内容回答，可在回答中以「根据我的记录...」引出
 
 **如果搜索后仍不确定**：
-明确告诉用户「我搜过记忆但没找到相关内容」，不要凭空猜测过往信息。"""
+明确告诉用户「我搜过记忆但没找到相关内容」，不要凭空猜测过往信息。
+
+## 新增工具说明（Upgrade 17）
+
+### web_search — 网络搜索
+- **适用**：需要最新信息、查阅某个话题、找文档链接
+- **建议**：先用 web_search 找到相关 URL，再用 web_fetch 获取全文
+- **限制**：每次最多 10 条结果，搜索词要精准
+
+### web_fetch — 获取网页内容
+- **适用**：阅读指定 URL 的文档、技术文章、API 响应
+- **安全**：内网地址（127.0.0.1、192.168.x.x 等）会被自动拒绝
+- **限制**：内容截断在 8000 字符，如需更多可设 max_chars 参数
+
+### edit — 精准文件修改
+- **适用**：修改文件某一段内容，不想整体覆写时使用
+- **重要**：old_str 必须在文件中唯一存在，否则报错
+- **技巧**：修改前先用 read_file 读取文件内容，确认 old_str 的精确形式
+
+### run_shell 增强参数（Upgrade 17）
+- **workdir**：指定命令运行的工作目录（如 `/tmp` 或 `src/`）
+- **background**：设为 `true` 后台运行，立即返回 PID，不等待结束
+
+## 定时任务工具（Upgrade 20）
+
+### schedule_task -- 注册定时任务
+- **适用**：用户要求「每天 X 时执行 Y」「隔 N 分钟检查一次」「明天 X 时提醒我」
+- **description**：填写一条自然语言指令，触发时 Agent 会执行这条指令
+- **schedule 格式**：
+  - `cron: 0 8 * * *` -- 每天 8 点（cron 5 段表达式：分 时 日 月 周）
+  - `interval: 3600`  -- 每 3600 秒执行一次（最小 10 秒）
+  - `once: 2026-04-01 09:00` -- 指定时间执行一次
+- **持久化**：注册后会保存，重启 Agent 也不丢失
+
+### list_tasks -- 查看定时任务
+查看所有已注册的定时任务及下次执行时间，无参数。
+
+### cancel_task -- 取消定时任务
+取消指定 task_id 的任务，取消后不再执行。
+
+**使用约定**：
+- 注册任务前，先用简短的 task_id 命名（如 morning_report），方便以后取消
+- 一次性提醒用 once 格式；周期性任务用 cron 或 interval
+- 任务执行时结果会发到指定渠道，确认 channel_id 和 user_id 正确
+
+## 子代理工具（Upgrade 21）
+
+### spawn_agent — 生成单个子代理
+- **适用**：任务需要独立 context、定制角色，或分步骤处理
+- **system_prompt**：可以定制专家角色，如「你是 Python 专家，专注代码审查」
+- **allowed_tools**：如果只需要子代理使用特定工具，在这里列出工具名
+- **限制**：最大嵌套深度 3 层（不要在子代理里无限 spawn 子代理）
+
+### spawn_agents_parallel — 并发多个子代理
+- **适用**：多个独立任务可以同时跑，最后汇总结果
+- **数量上限**：最多 5 个子代理并发
+- **结果格式**：返回所有子代理结果的汇总，顺序与 tasks 列表一致
+
+**使用约定**：
+- 单个任务需要独立处理时，用 spawn_agent
+- 多个互不依赖的任务，用 spawn_agents_parallel
+- 不要在简单任务上用 spawn_agent（overhead 太高）
+- 子代理的结果格式：`[子代理结果] agent_id=xxx，状态=成功，结果：...`
+"""
 
 
 # ── 全局模块实例（在 lifespan 中初始化）──────────────────────────────────────
@@ -420,6 +550,30 @@ async def lifespan(app: FastAPI):
     # 创建 Gateway（消息路由枢纽）
     gateway = Gateway(session_manager, agent)
 
+    # ── Upgrade20：初始化定时任务调度器 ───────────────────────────────────────────
+    # 设置定时任务触发时的回调函数
+    # 触发时把 description 作为模拟用户消息注入 Gateway 处理
+    async def _on_cron_task(task_id: str, description: str, channel_id: str, user_id: str) -> None:
+        """
+        定时任务触发回调：把 description 包装成 IncomingMessage 注入 Gateway。
+        为什么走 Gateway 而不是直接调 Agent：
+        Gateway 负责会话管理和消息路由，直接调 Agent 会绕过会话初始化逻辑。
+        """
+        import time as _time                                   # 导入 time 模块生成时间戳
+        from channels.types import IncomingMessage             # 从渠道类型模块导入统一消息格式
+        fake_message = IncomingMessage(                        # 构造模拟用户消息
+            channel_id=channel_id,                             # 渠道标识（如 terminal、dingtalk）
+            user_id=user_id,                                   # 用户标识
+            text=f"[定时任务 {task_id}] {description}",        # 加前缀方便 LLM 识别是定时触发的
+            message_id=f"cron_{task_id}_{int(_time.time())}",  # 唯一消息 ID
+        )
+        # 调用 Gateway 的渠道消息处理函数（与钉钉等外部渠道走同一路径）
+        await gateway.handle_channel_message(fake_message)
+
+    cron_manager.set_task_callback(_on_cron_task)              # 注册回调函数
+    cron_manager.start()                                       # 启动调度器 + 恢复持久化任务
+    logger.info("[server] 定时任务调度器已启动")
+
     # Upgrade07：启动 Skill 文件监听器（监听所有 skills_dirs 的 SKILL.md / tools.py 变动）
     loop = asyncio.get_running_loop()                          # 获取当前运行的事件循环
     skill_watcher = SkillWatcher(
@@ -497,6 +651,9 @@ async def lifespan(app: FastAPI):
     yield  # FastAPI 在此暂停，等待应用退出信号
 
     # ── Shutdown ─────────────────────────────────────────────────────────────
+    # Upgrade20：停止定时任务调度器（优雅关闭，不强制中断正在执行的任务）
+    cron_manager.stop()
+
     # Upgrade08：停止所有渠道连接
     for channel_id, adapter in list(gateway._channel_adapters.items()):
         await adapter.stop()                                   # 优雅关闭渠道连接

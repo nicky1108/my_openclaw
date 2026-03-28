@@ -18,10 +18,13 @@ tools/shell_runner.py — Shell 命令执行工具
   - 有 Gateway 时走真实弹窗审批流程，无 Gateway 时降级到文字提示兜底
 """
 
-import asyncio  # asyncio.create_subprocess_exec：真正异步的子进程，不阻塞事件循环
-import json      # 标准库：用于 trust_command_handler 返回 JSON 格式结果
-import shlex     # Python 标准库：正确解析 shell 命令行（处理引号、转义等）
-import re        # Python 标准库：正则表达式，用于危险模式匹配
+import asyncio   # asyncio.create_subprocess_exec：真正异步的子进程，不阻塞事件循环
+import json       # 标准库：用于 trust_command_handler 返回 JSON 格式结果
+import logging    # 标准库：日志记录（Upgrade17 新增：后台进程启动日志）
+import shlex      # Python 标准库：正确解析 shell 命令行（处理引号、转义等）
+import re         # Python 标准库：正则表达式，用于危险模式匹配
+
+logger = logging.getLogger(__name__)  # 创建与当前模块同名的 logger
 
 from core.config_loader import get_safe_commands, trust_add  # Upgrade05：从配置中心读取白名单，支持运行时追加
 from types_ import ToolResult  # Upgrade06：使用统一的 ToolResult 类型
@@ -168,8 +171,64 @@ async def execute_shell_handler(
                 }
             )
 
-    # ── 确定工作目录：优先用 params 传入的 cwd，没有则用当前目录 ───────────
-    cwd = params.get("cwd", ".")
+    # ── 确定工作目录：Upgrade17 新增 workdir 参数，兼容旧版 cwd ───────────
+    # 优先用 workdir（新参数），其次用 cwd（旧参数），都没有则用 None（继承当前目录）
+    raw_workdir = params.get("workdir", "") or params.get("cwd", "")
+
+    # Upgrade17 新增：解析 workdir 并做安全校验
+    resolved_cwd = None  # None 表示继承当前目录（asyncio.create_subprocess_exec 的默认行为）
+    if raw_workdir and raw_workdir != ".":
+        import pathlib as _pathlib  # 延迟导入，避免影响模块加载时间
+        try:
+            # 把 workdir 转成绝对路径，解析 ../ 等相对路径，防止路径穿越
+            wd_path = _pathlib.Path(raw_workdir).resolve()
+            # 安全检查：禁止在系统目录下执行命令，防止破坏操作系统
+            # 危险系统目录列表；macOS 下 /etc→/private/etc，所以同时列出两种形式
+            DANGEROUS_DIRS = [
+                "/etc", "/bin", "/sbin", "/usr/bin", "/usr/sbin", "/boot", "/sys", "/proc",
+                "/private/etc", "/private/bin", "/private/sbin",  # macOS 下的真实路径
+            ]
+            for danger in DANGEROUS_DIRS:
+                if str(wd_path).startswith(danger):
+                    return ToolResult(
+                        success=False,
+                        error={
+                            "code": "DANGEROUS_WORKDIR",
+                            "message": f"安全拒绝：workdir {wd_path!r} 是系统目录，不允许在此执行命令"
+                        }
+                    )
+            # workdir 必须存在，不存在时给出明确提示而非 FileNotFoundError
+            if not wd_path.exists():
+                return ToolResult(
+                    success=False,
+                    error={"code": "WORKDIR_NOT_FOUND", "message": f"workdir 不存在：{wd_path}"}
+                )
+            resolved_cwd = str(wd_path)  # 转为字符串供 subprocess 使用
+        except Exception as e:
+            return ToolResult(
+                success=False,
+                error={"code": "WORKDIR_ERROR", "message": f"workdir 解析失败：{e}"}
+            )
+
+    # Upgrade17 新增：后台运行支持
+    # background=True 时，用 Popen 立即返回 PID，不等待命令结束
+    background: bool = bool(params.get("background", False))
+    if background:
+        import subprocess as _subprocess  # 延迟导入，仅后台模式时使用
+        # Popen 创建子进程但不等待结束，适合需要在后台长期运行的命令
+        # shell=True：让 shell 解析命令，兼容复杂命令语法（后台模式可接受此风险）
+        proc_bg = _subprocess.Popen(
+            command,
+            shell=True,                   # 后台运行用 shell=True，兼容复杂命令
+            cwd=resolved_cwd,             # 指定工作目录（None 表示继承当前目录）
+            stdout=_subprocess.DEVNULL,   # 后台进程丢弃 stdout，不需要捕获
+            stderr=_subprocess.DEVNULL,   # 后台进程丢弃 stderr，不需要捕获
+        )
+        logger.info(f"[shell_runner] 后台进程已启动，PID={proc_bg.pid}，命令={command!r}")
+        return ToolResult(
+            success=True,
+            data=f"后台进程已启动，PID={proc_bg.pid}，命令：{command}"
+        )
 
     try:
         # 解析命令为 token 列表（shlex.split 正确处理引号）
@@ -178,12 +237,12 @@ async def execute_shell_handler(
         # asyncio.create_subprocess_exec：创建异步子进程
         # *cmd_parts 把命令列表展开为位置参数（更安全，避免 shell 注入）
         # stdout/stderr=PIPE：捕获输出，不打印到控制台
-        # cwd=cwd：在指定工作目录下执行
+        # cwd=resolved_cwd：在指定工作目录下执行（Upgrade17 新增 workdir 支持）
         proc = await asyncio.create_subprocess_exec(
             *cmd_parts,
             stdout=asyncio.subprocess.PIPE,   # 捕获标准输出
             stderr=asyncio.subprocess.PIPE,   # 捕获标准错误输出
-            cwd=cwd,                          # 工作目录
+            cwd=resolved_cwd,                 # 工作目录（None 表示继承当前目录）
         )
 
         # await communicate()：等待子进程结束，收集 stdout 和 stderr

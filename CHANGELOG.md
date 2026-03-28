@@ -1,5 +1,81 @@
 # Changelog
 
+## [V5.0] - 2026-03-29
+
+### 🎯 教学重点：子代理架构设计
+
+V5.0 的核心是**子代理（Sub-Agent）**机制——这是多 Agent 系统的入门概念。主 Agent 可以像"项目经理"一样，将子任务分配给专门的"专家代理"并行处理，最后汇总结果。
+
+**关键设计决策（适合教学讨论）：**
+1. **为什么子代理不共享对话历史？** → 避免上下文污染，每个子任务有独立上下文
+2. **为什么用 ContextVar 而不是全局变量记录嵌套深度？** → asyncio 并发安全，多个子代理同时运行互不干扰
+3. **为什么限制最大嵌套深度（3层）？** → 防止无限递归，保护系统资源
+4. **为什么子代理是"用完即弃"的？** → 降低复杂度，不需要管理子代理生命周期
+
+---
+
+### 新增
+
+- **Upgrade 21A: 串行子代理 `spawn_agent`**
+  - 新增 `core/sub_agent.py`: `SubAgentRunner` 类，轻量级子代理运行时
+    - 独立对话历史（`_messages`），不污染主 Agent
+    - 支持专属 `system_prompt`（实现"专家角色"，如"你是 Python 代码审查专家"）
+    - 支持 `allowed_tools` 白名单（细粒度权限控制）
+    - 支持 `max_turns` 限制（默认 10，防止子代理死循环）
+  - 新增 `tools/spawn_tools.py`: `spawn_agent` 工具
+    - 检查嵌套深度（`MAX_SPAWN_DEPTH = 3`），防止无限递归
+    - 使用 `contextvars.ContextVar` 实现异步安全的深度计数
+    - 通过 `context` 参数注入 `llm_client` 和 `tool_registry`
+
+- **Upgrade 21B: 并发子代理 `spawn_agents_parallel`**
+  - 同一文件新增 `spawn_agents_parallel` 工具
+    - 最多并发 5 个子代理（防止资源过度占用）
+    - 使用 `asyncio.gather()` 并行执行，`return_exceptions=True` 确保单个子代理失败不影响其他
+    - 结果按任务顺序汇总返回
+
+- **完整 JSON Schema 参数校验（支撑子代理）**
+  - `tool_registry.py` 新增 `_json_schemas` 字典，存储完整 JSON Schema
+  - `register()` 新增 `json_schema` 参数
+  - 参数校验优先使用完整 Schema（支持嵌套数组/对象），回退到简化版
+  - `server.py` `_register_from_schema()` 同时传递简化版和完整版 Schema
+
+### 变更
+
+- `agent.py`: 工具执行前注入 `llm_client` 和 `tool_registry` 到 `registry._context`
+- `core/tool_registry.py`: 新增 `get_all_schemas()` 方法，供子代理获取可用工具列表
+- `server.py`: 
+  - 注册 `spawn_agent` 和 `spawn_agents_parallel` 工具
+  - System Prompt 追加子代理工具使用说明
+
+### 兼容性
+
+- 所有现有工具无需修改，完全向后兼容
+- 子代理工具通过 `context` 参数获取依赖，不破坏现有调用约定
+
+---
+
+### 版本能力全景（V5.0 累计）
+
+| 能力 | 状态 |
+|------|------|
+| 多渠道（WebUI / 钉钉 / 终端） | ✅ |
+| 流式输出（SSE / WebSocket） | ✅ |
+| 长期记忆（FTS5 + 摘要层 MEMORY.md） | ✅ |
+| 记忆跨渠道共享 | ✅ |
+| 多 LLM 模型切换 + Fallback 链 | ✅ |
+| 工具调用（memory / send_card / skill） | ✅ |
+| DingTalk ActionCard 交互卡片 | ✅ |
+| JSON Schema 工具参数校验 | ✅ |
+| 上下文压缩（Compactor） | ✅ |
+| Skill 热加载（SkillWatcher） | ✅ |
+| Web UI 模型管理 | ✅ |
+| SiliconFlow / MiniMax / OpenAI 兼容 | ✅ |
+| **子代理（串行 + 并发）** | ✅ **NEW** |
+| **子代理权限白名单** | ✅ **NEW** |
+| **子代理递归深度防护** | ✅ **NEW** |
+
+---
+
 ## [V4.0] - 2026-03-28
 
 ### 新增
