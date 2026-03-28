@@ -42,9 +42,46 @@ logger = logging.getLogger(__name__)     # 当前模块的 logger，方便统一
 
 # -- Upgrade08 新增：各渠道的 System Prompt 补充片段（渠道专属上下文）-----------
 _CHANNEL_PROMPTS: dict[str, str] = {
-    "dingtalk": "当前对话来自钉钉渠道。请保持回复简洁，避免使用复杂 Markdown 格式（钉钉只支持有限的 Markdown）。",
+    "dingtalk": """当前对话来自钉钉渠道。请保持回复简洁，避免使用复杂 Markdown 格式（钉钉只支持有限的 Markdown）。
+
+## 钉钉渠道专属工具
+
+你可以使用 `send_card` 工具发送带按钮的交互卡片：
+
+**适用场景：**
+- 任务完成后，给用户提供 2~4 个操作选项（如「查看详情 / 重新生成 / 忽略」）
+- 需要用户做简单选择时（不超过 4 个选项）
+
+**使用约定：**
+- 卡片是对用户的「提问」，正文说明背景，按钮是可选项
+- 用户点击按钮后，按钮文字会发回来，你正常理解并处理即可
+- 不要滥用卡片——普通回答用文字，有明确选择操作时再用卡片
+- user_id 从当前消息的发送者 ID 获取""",
     "terminal": "",                      # 终端无需特殊约束
 }
+
+
+# -- Upgrade16 新增：消息类型自动检测函数 -----------------------------------------
+def _detect_message_type(text: str) -> str:
+    """
+    自动判断钉钉消息类型。
+    含 Markdown 语法标志 → "markdown"；否则 → "text"。
+
+    为什么放在 gateway 而不是让 LLM 决定：
+    Markdown 特征字符串明显，字符串检测准确率够用，
+    且不消耗 LLM 的决策资源，不增加 System Prompt 长度。
+    """
+    # Markdown 语法的常见标志（任意一个命中即判定为 Markdown）
+    MARKDOWN_HINTS = [
+        "# ",    # 标题
+        "**",    # 加粗
+        "```",   # 代码块
+        "- ",    # 无序列表
+        "| ",    # 表格
+        "\n\n",  # 段落分隔（纯文本通常单换行，Markdown 段落用双换行）
+    ]
+    # 遍历所有 Markdown 标志，任意一个匹配即返回 "markdown"
+    return "markdown" if any(hint in text for hint in MARKDOWN_HINTS) else "text"
 
 
 class Gateway:
@@ -798,6 +835,8 @@ class Gateway:
         session_key: str,
         user_message: str,
         extra_system_prompt: str = "",
+        channel_id: str = "",              # Upgrade16 新增：渠道 ID，用于设置 context
+        channel_adapter: ChannelAdapter = None,  # Upgrade16 新增：渠道 Adapter，用于设置 context
     ) -> str:
         """
         简化的 Agent 执行方法（供 handle_channel_message 调用）。
@@ -807,6 +846,14 @@ class Gateway:
           - 更轻量，只关心"用户消息进、Agent 回复出"
         """
         session = await self.session_manager.get_or_create(session_key)  # 获取或创建 Session
+
+        # Upgrade16：设置 tool_registry 的 context（供 send_card 等工具使用）
+        # context 包含：channel_adapter、channel_id、session_key
+        self._agent.registry.set_context({
+            "channel_adapter": channel_adapter,  # 当前渠道的 Adapter 实例
+            "channel_id": channel_id,            # 当前渠道标识符
+            "session_key": session_key,          # 当前会话 key
+        })
 
         # 如果有渠道专属 System Prompt，追加到 Session 的 system 消息中
         if extra_system_prompt:
@@ -888,17 +935,21 @@ class Gateway:
 
         try:
             # 调用 Agent 处理（注入渠道 prompt）
+            # Upgrade16：传入 channel_id 和 adapter，用于设置 tool_registry 的 context
             reply = await self._agent_runner(
                 session_key=session_key,
                 user_message=message.text,
                 extra_system_prompt=channel_prompt,
+                channel_id=channel_id,           # 传入渠道 ID
+                channel_adapter=adapter,          # 传入渠道 Adapter
             )
-            # 将回复发回渠道
+            # 自动检测回复内容是否含 Markdown 语法，选择对应消息类型
+            detected_type = _detect_message_type(reply)  # "text" 或 "markdown"，由内容自动判断
             out_msg = OutgoingMessage(
                 channel_id=channel_id,
                 user_id=message.user_id,
                 text=reply,
-                message_type="text",               # 默认纯文本（后续可根据内容自动判断）
+                message_type=detected_type,   # Upgrade16：自动检测，不再固定为 "text"
             )
             await adapter.send(out_msg)            # 通过 Adapter 发送到渠道
         except Exception as e:

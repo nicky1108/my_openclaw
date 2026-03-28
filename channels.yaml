@@ -22,10 +22,17 @@ channels:
   #   3. 复制应用的 Client ID 和 Client Secret 填入下方
   - type: dingtalk
     name: 钉钉机器人
-    enabled: false          # 设为 true 并填写下方参数后启用
+    enabled: true          # Upgrade16：已启用
     params:
-      client_id: YOUR_CLIENT_ID         # 钉钉应用的 AppKey（应用管理后台获取）
-      client_secret: YOUR_CLIENT_SECRET # 钉钉应用的 AppSecret
+      client_id: dingxjkq5tma4p38suw0                    # 钉钉应用的 AppKey
+      client_secret: NMOvHrnGJlXjpNHNDWx5Z-jkr4DNoQCUIaxMR9_oOj---Aj0O2C7gyUtR8ER5y9g  # 钉钉应用的 AppSecret
+
+  # 终端渠道（本地测试用）
+  - type: terminal
+    name: 终端测试
+    enabled: true           # 启用终端渠道进行测试
+    params:
+      welcome_message: "欢迎使用 OpenClaw AI Agent！"
 
   # 以下是新增其他渠道的示例（注释掉，供参考）
   #

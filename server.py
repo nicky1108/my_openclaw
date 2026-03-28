@@ -56,7 +56,8 @@ from tools.echo import echo_handler                  # echo 回显工具
 from tools.file_reader import read_file_handler      # 文件读取工具
 from tools.file_writer import write_file_handler     # 文件写入工具
 from tools.shell_runner import run_shell_handler, trust_command_handler  # Shell 执行 + 信任命令
-from tools.memory import handle_memory_write, handle_memory_search  # 长期记忆读写
+from tools.memory import handle_memory_write, handle_memory_search, handle_memory_summary_update  # 长期记忆读写 + 摘要更新
+from tools.send_card import SKILL_HANDLERS as send_card_handlers, SKILL_TOOL_SCHEMAS as send_card_schemas  # Upgrade16：发送卡片工具
 
 # 项目根目录绝对路径（作为文件工具和 shell 工具的安全边界）
 BASE_DIR = Path(__file__).parent
@@ -154,6 +155,20 @@ def build_registry() -> ToolRegistry:
         ],
     )
 
+    # Upgrade13 新增：memory_summary_update 工具 —— 更新 MEMORY.md 摘要层中指定段落
+    registry.register(
+        "memory_summary_update", handle_memory_summary_update, base_dir="",
+        description=(
+            "更新长期记忆摘要（MEMORY.md）中指定段落的内容。"
+            "用于记录用户身份、核心偏好、项目关键约定等「始终需要记住」的信息。"
+            "与 memory_write（写日记）不同，这里的内容每次启动都会注入 System Prompt，无需搜索即可获取。"
+        ),
+        parameters=[
+            {"name": "section", "type": "string", "description": "要更新的段落名称，如「用户信息」「核心偏好」「项目约定」", "required": True},
+            {"name": "content", "type": "string", "description": "该段落的新内容，会完全替换原有内容，请写完整", "required": True},
+        ],
+    )
+
     # Upgrade05 新增：trust_command 工具 —— 运行时追加信任命令到白名单
     registry.register(
         "trust_command", trust_command_handler, base_dir="",
@@ -168,13 +183,56 @@ def build_registry() -> ToolRegistry:
         ],
     )
 
+    # Upgrade16 新增：send_card 工具 —— 发送钉钉 ActionCard 交互卡片
+    # 从 SKILL_TOOL_SCHEMAS 取出 schema，转换为 ToolRegistry 的 parameters 格式
+    send_card_schema = send_card_schemas[0]  # send_card 只有一个 schema
+    send_card_params = send_card_schema.get("parameters", {}).get("properties", {})
+    send_card_required = send_card_schema.get("parameters", {}).get("required", [])
+    # 转换为 list[dict] 格式
+    send_card_parameters = [
+        {
+            "name": name,
+            "type": prop.get("type", "string"),
+            "description": prop.get("description", ""),
+            "required": name in send_card_required,
+        }
+        for name, prop in send_card_params.items()
+    ]
+    registry.register(
+        "send_card", send_card_handlers["send_card"], base_dir="",
+        description=send_card_schema.get("description", ""),
+        parameters=send_card_parameters,
+    )
+
     return registry
 
 
 def build_base_system_prompt() -> str:
-    """返回基础 System Prompt 模板"""
-    return """你是一个智能助手，可以使用工具帮助用户完成任务。
+    """
+    返回基础 System Prompt 模板。
+    Upgrade 13：读取 memory/MEMORY.md 摘要并注入，追加召回规则和去重规则。
+    """
+    import pathlib
 
+    # ── 读取 MEMORY.md 摘要（始终注入，不依赖搜索）──────────────────────────
+    MEMORY_DIR = pathlib.Path("memory")
+    memory_summary = ""
+    memory_md_path = MEMORY_DIR / "MEMORY.md"
+    if memory_md_path.exists():
+        memory_summary = memory_md_path.read_text(encoding="utf-8").strip()
+
+    # 注入摘要（只在 MEMORY.md 非空时加这段）
+    memory_summary_section = ""
+    if memory_summary:
+        memory_summary_section = f"""
+## 核心记忆摘要（始终有效，无需搜索）
+
+{memory_summary}
+
+"""
+
+    return f"""你是一个智能助手，可以使用工具帮助用户完成任务。
+{memory_summary_section}
 ## 工具调用原则
 - 只在需要使用工具时才调用，不要重复调用相同的工具和参数。
 - 如果不需要调用工具，直接回答用户的问题即可。
@@ -188,7 +246,7 @@ def build_base_system_prompt() -> str:
 **主动调用 `memory_write` 的场景：**
 - 用户告知姓名、身份、职业、所在地等个人信息
 - 用户表达明确的偏好或习惯（如「我喜欢简洁的回答」「我用 Python」）
-- 用户纠正了你的错误认知（如「不，我叫 allen 不是 Test」）
+- 用户纠正了你的错误认知（如「不，我叫 X 不是 Y」）
 - 重要的决策或结论（如「我们决定用方案 A」）
 - 项目关键信息（如技术栈、架构约定）
 
@@ -199,7 +257,36 @@ def build_base_system_prompt() -> str:
 
 **主动调用 `memory_search` 的场景：**
 - 用户提到「上次」「之前」「你还记得」等字眼
-- 你不确定是否已有相关背景信息时，先搜索再回答"""
+- 你不确定是否已有相关背景信息时，先搜索再回答
+
+**写入前去重检查：**
+调用 `memory_write` 之前，先执行 `memory_search` 确认是否已有相似内容。
+如果搜索结果包含语义相近的条目，跳过写入，不重复记录。
+
+**两类记忆工具的使用场景：**
+- `memory_write`：记录具体事件、临时信息、对话中发现的事实（写入日期文件，可搜索）
+- `memory_summary_update`：更新用户身份、核心偏好、项目关键约定（写入 MEMORY.md，每次启动都可见）
+
+判断原则：
+- 「用户叫 XX」→ 用 `memory_summary_update` 更新「用户信息」段落
+- 「我们今天决定用方案 A」→ 用 `memory_write` 写日记，若属于项目约定也同时用 `memory_summary_update` 更新「项目约定」
+- 「今天天气不错」→ 不需要保存
+
+## 记忆召回规则
+
+回答以下类型的问题时，**必须先调用 `memory_search` 检索记忆，再回答**：
+- 用户的过往偏好、习惯、身份信息（如「我上次说我叫什么？」）
+- 之前讨论过的决策、技术选型、项目约定（如「我们选了哪个方案？」）
+- 历史任务的结论或进展（如「上次那个 bug 解决了吗？」）
+- 任何涉及「上次 / 之前 / 我们曾经」的问题
+
+**召回流程**：
+1. 调用 `memory_search` 搜索相关关键词
+2. 如果搜到结果，调用 `memory_get` 获取具体内容
+3. 结合记忆内容回答，可在回答中以「根据我的记录...」引出
+
+**如果搜索后仍不确定**：
+明确告诉用户「我搜过记忆但没找到相关内容」，不要凭空猜测过往信息。"""
 
 
 # ── 全局模块实例（在 lifespan 中初始化）──────────────────────────────────────
@@ -634,8 +721,8 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
 @app.get("/admin/channels")
 async def list_channels():
     """
-    查看所有渠道的连接状态。
-    返回：{ "channels": [{ "id": "dingtalk", "state": "connected", "type": "DingTalkAdapter" }] }
+    查看所有渠道的连接状态，包含累计重连次数。
+    返回：{ "channels": [{ "id": "dingtalk", "state": "connected", "type": "...", "reconnect_count": 0 }] }
     """
     result = []                                                    # 收集所有渠道信息
     for channel_id, adapter in gateway._channel_adapters.items():  # 遍历已注册的渠道
@@ -643,6 +730,7 @@ async def list_channels():
             "id": channel_id,                                      # 渠道标识
             "type": adapter.__class__.__name__,                    # 适配器类名
             "state": adapter.get_state().value,                    # 状态机的字符串值
+            "reconnect_count": adapter.get_reconnect_count(),      # 累计重连次数
         })
     return {"channels": result}                                    # 返回 JSON
 

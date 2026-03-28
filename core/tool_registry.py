@@ -8,6 +8,7 @@ core/tool_registry.py — 工具注册表
 """
 
 import asyncio  # 标准库：提供 await / gather 等异步原语
+import inspect  # Upgrade16：运行时检查函数签名，判断是否接受 context 参数
 from typing import Callable                               # Callable 类型注解，表示「可调用对象（函数）」
 from core.loop_detector import LoopDetector, LoopLevel   # 引入重复调用检测器和级别枚举
 from types_ import ToolDefinition, ToolParameters, ToolParam  # Upgrade02：工具定义数据结构
@@ -45,6 +46,10 @@ class ToolRegistry:
 
         # Upgrade10 新增：记录最近的检测结果中是否需要 compaction
         self._needs_compaction = False
+
+        # Upgrade16 新增：当前会话的上下文信息（由 Gateway 设置，供 send_card 等工具使用）
+        # context 包含：channel_adapter、channel_id、session_key 等
+        self._context: dict = {}
 
     def register(
         self,
@@ -191,7 +196,14 @@ class ToolRegistry:
             # 如果 handler 是普通同步函数，需要用 asyncio.to_thread() 包装
             if asyncio.iscoroutinefunction(handler):
                 # handler 是 async def，直接 await 执行
-                result = await handler(args, base_dir)
+                # Upgrade16：检查 handler 是否接受 context 参数
+                sig = inspect.signature(handler)
+                params = list(sig.parameters.keys())
+                # 如果 handler 签名包含 context 参数，传入当前会话的 context
+                if "context" in params:
+                    result = await handler(args, base_dir, context=self._context)
+                else:
+                    result = await handler(args, base_dir)
             else:
                 # handler 是同步 def（兼容未来可能存在的第三方同步工具）
                 # asyncio.to_thread 把同步函数放进线程池运行，不阻塞事件循环
@@ -224,3 +236,21 @@ class ToolRegistry:
     def needs_compaction(self) -> bool:
         """Upgrade10 新增：返回是否需要触发 compaction（由 Agent 检查）"""
         return self._needs_compaction
+
+    # ── Upgrade16 新增：context 支持 ─────────────────────────────────────────────
+
+    def set_context(self, context: dict) -> None:
+        """
+        设置当前会话的上下文信息。
+        由 Gateway 在处理渠道消息时调用，供 send_card 等工具使用。
+
+        context 字典包含：
+          - channel_adapter: 当前渠道的 Adapter 实例
+          - channel_id: 当前渠道标识符（如 "dingtalk"）
+          - session_key: 当前会话 key（用于日志追踪）
+        """
+        self._context = context or {}  # 空 context 用空字典替代
+
+    def get_context(self) -> dict:
+        """获取当前会话的上下文信息。"""
+        return self._context

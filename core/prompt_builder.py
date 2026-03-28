@@ -26,6 +26,7 @@ class PromptBuilder:
         self,
         role_desc: str = "你是一个有用的 AI 助手。",
         memory_context: str = "",
+        channel_id: str = "",  # Upgrade16 新增：渠道 ID，用于追加渠道专属工具说明
     ) -> str:
         """
         构建 system prompt 文字内容。
@@ -33,6 +34,7 @@ class PromptBuilder:
         参数：
             role_desc:      角色描述（Agent 的定位和性格）
             memory_context: 从记忆库检索到的相关记忆（Upgrade04 注入，现在传空字符串即可）
+            channel_id:     当前会话的渠道 ID（Upgrade16 新增），用于追加渠道专属工具说明
 
         返回：
             system prompt 字符串，作为 messages 列表第一条消息的 content
@@ -46,6 +48,27 @@ class PromptBuilder:
         # 这样 LLM 在回复时能"想起"之前的相关信息
         if memory_context:
             parts.append(f"\n\n## 相关记忆\n{memory_context}")
+
+        # Upgrade16 新增：钉钉渠道专属工具说明
+        # 如果当前会话来自钉钉渠道，追加 send_card 工具使用指引
+        if channel_id == "dingtalk":
+            parts.append("""
+
+## 钉钉渠道专属工具
+
+你当前对话来自钉钉渠道，可以使用以下额外工具：
+
+**`send_card` — 发送交互卡片**
+
+适合以下场景：
+- 任务完成后，给用户提供 2~4 个操作选项（如「查看详情 / 重新生成 / 忽略」）
+- 需要用户做简单选择时（不超过 4 个选项）
+
+使用约定：
+- 卡片是对用户的「提问」，正文说明背景，按钮是可选项
+- 用户点击按钮后，按钮文字会发回来，你正常理解并处理即可
+- 不要滥用卡片——普通回答用文字，有明确选择操作时再用卡片
+- user_id 从当前消息的发送者 ID 获取（已在上下文中）""")
 
         return "\n".join(parts)   # 用换行符拼接所有部分
 

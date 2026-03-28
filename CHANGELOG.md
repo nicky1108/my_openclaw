@@ -1,5 +1,59 @@
 # Changelog
 
+## [V4.0] - 2026-03-28
+
+### 新增
+- **Upgrade 16: 钉钉富文本 + ActionCard 交互卡片**
+  - 新增 `tools/send_card.py`：DingTalk ActionCard 工具，支持标题、正文、多按钮
+  - 新增 `_detect_message_type()`：自动识别 Markdown 格式，动态切换 text / markdown / card 消息类型
+  - `gateway.py` 支持 `channel_id` / `channel_adapter` 上下文注入，send_card 工具可获取当前渠道实例
+  - `tool_registry.py` 新增 `set_context()` / `get_context()`，工具执行时自动注入 context 参数
+  - `prompt_builder.py` 支持按 `channel_id` 生成渠道差异化指令（钉钉专属 send_card 说明）
+  - `server.py` 注册 send_card 工具及 JSON Schema
+
+- **多 LLM Provider 兼容层**
+  - `llm_client.py` 新增 `_clean_messages()`：assistant 消息含 tool_calls 时将空 content 转为 None，兼容 SiliconFlow 等严格校验的 API
+  - 自动检测 SiliconFlow provider，跳过 tools 参数（DeepSeek-V3 不支持 function calling）
+
+### 修复
+- **记忆系统深度修复（6 个根因）**
+
+  1. `session_manager.py` `_build_system_prompt()`：改为实时调用 `build_base_system_prompt()` 读取最新 MEMORY.md，不再使用启动时快照
+  2. `session_manager.py` `inject_relevant_memory()`：三处 `self._base_system_prompt` 均改为实时 `build_base_system_prompt()`，确保每轮对话注入时也使用最新记忆
+  3. `memory_store.py` `memory_load_recent()`：添加 MEMORY.md 跳过逻辑，防止摘要文件标题被解析为 `[unknown]` 垃圾记忆
+  4. `memory_store.py` `_fallback_search()`：同上，排除 MEMORY.md 防止搜索结果被污染
+  5. `tools/memory.py` 三个 handler 签名补全 `base_dir: str = ""` 参数，与 `tool_registry.execute()` 调用约定对齐（此前记忆工具实际上从未成功执行）
+  6. `server.py` prompt 模板示例中去除硬编码用户名（"allen"），改为占位符，防止 LLM 把示例当事实
+
+- **钉钉消息格式修复**
+  - `dingtalk.py` msgKey 由硬编码 `sampleText` 改为根据 message_type 动态映射
+  - msgParam 结构从嵌套改为扁平，符合钉钉 batchSend API 要求
+
+### 变更
+- `.gitignore` 新增排除规则：`*bak.py`、`*upgrade12bak.py`、`*upgrade13bak.py`、`data/*.db`
+- `channels.yaml` 配置钉钉机器人 clientID / clientSecret
+- `config.json` 新增 SiliconFlow provider 配置
+- `requirements.txt` 新增 `dingtalk-stream` 依赖
+
+### 版本能力全景（V4.0 累计）
+
+| 能力 | 状态 |
+|------|------|
+| 多渠道（WebUI / 钉钉 / 终端） | ✅ |
+| 流式输出（SSE / WebSocket） | ✅ |
+| 长期记忆（FTS5 + 摘要层 MEMORY.md） | ✅ |
+| 记忆跨渠道共享 | ✅ |
+| 多 LLM 模型切换 + Fallback 链 | ✅ |
+| 工具调用（memory / send_card / skill） | ✅ |
+| DingTalk ActionCard 交互卡片 | ✅ |
+| JSON Schema 工具参数校验 | ✅ |
+| 上下文压缩（Compactor） | ✅ |
+| Skill 热加载（SkillWatcher） | ✅ |
+| Web UI 模型管理 | ✅ |
+| SiliconFlow / MiniMax / OpenAI 兼容 | ✅ |
+
+---
+
 ## [V3.1] - 2026-03-28
 
 ### 新增

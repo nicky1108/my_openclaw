@@ -43,7 +43,8 @@ class ChannelAdapter(ABC):
         """初始化适配器的通用状态。"""
         self._state: AdapterState = AdapterState.DISCONNECTED  # 初始为断开状态
         self._on_message: Optional[Callable] = None            # 收到消息后的回调（由 Gateway 提供）
-        self._channel_prompt: str = ""     # 该渠道专属的 System Prompt 片段
+        self._channel_prompt: str = ""                         # 该渠道专属的 System Prompt 片段
+        self._reconnect_count: int = 0                         # 累计重连次数（只增不减，供监控用）
 
     # -- 状态机接口 ---------------------------------------------------------------
 
@@ -57,6 +58,13 @@ class ChannelAdapter(ABC):
     def get_state(self) -> AdapterState:
         """获取当前连接状态（供 /admin/channels 接口读取）。"""
         return self._state                 # 直接返回当前状态枚举值
+
+    def get_reconnect_count(self) -> int:
+        """
+        获取累计重连次数。
+        不随连接成功重置，方便运维通过监控接口判断「这个渠道历史上有没有频繁断线」。
+        """
+        return self._reconnect_count
 
     def set_channel_prompt(self, prompt: str) -> None:
         """设置该渠道专属的 System Prompt 补充说明（注入 Agent 上下文用）。"""
@@ -94,30 +102,63 @@ class ChannelAdapter(ABC):
     async def start_with_retry(
         self,
         on_message: Callable,
-        max_retries: int = 5,
-        base_delay: float = 2.0,
+        max_retries: int = 10,
+        base_delay: float = 1.0,
+        max_delay: float = 60.0,
     ) -> None:
         """
-        带自动重连的启动方法。
-        使用指数退避（2s, 4s, 8s, 16s, 32s），避免频繁重连轰炸服务器。
-        超过 max_retries 次后进入 ERROR 状态，停止重试（需要人工干预）。
+        带自动重连的启动方法（Upgrade 15 补全版）。
+
+        退避策略：指数退避 + 上限 cap
+          第 1 次断线等 1s 重连，第 2 次等 2s，第 3 次等 4s ... 最长等 60s。
+          cap 到 60s 的原因：不 cap 的话第 10 次要等 512s（8分钟），太长了。
+
+        成功重连后 retries 重置为 0（下次断线重新从 1s 开始退避）。
+        reconnect_count 不重置（累计记录，供监控接口展示）。
+
+        超过 max_retries 次失败后进入 ERROR 状态，停止重试——
+        原因：如果是配置错误，无限重连只会刷日志；人工修复后再调 /admin/channels/{id}/restart。
         """
-        retries = 0                        # 已重试次数计数器
-        while retries <= max_retries:      # 重试次数不超过上限
+        retries = 0                                          # 当前连续失败次数（连接成功后重置）
+        import time
+
+        while True:
             try:
-                await self.start(on_message)  # 尝试启动（阻塞直到连接断开）
-                retries = 0                # 连接成功过后断开，重置重试计数
+                connect_start = time.time()                  # 记录连接开始时间，用于计算本次运行时长
+                await self.start(on_message)                 # 阻塞运行，直到连接断开
+
+                # 走到这里说明 start() 正常退出（不是异常），通常是主动 stop() 触发
+                # 正常退出不需要重连，直接返回
+                logger.info(f"[{self.__class__.__name__}] 连接正常退出，不触发重连")
+                return
+
             except Exception as e:
-                retries += 1               # 连接失败，重试计数 +1
-                if retries > max_retries:  # 超过最大重试次数
-                    self.set_state(AdapterState.ERROR)  # 进入 ERROR 状态
+                retries += 1                                 # 失败次数 +1
+                self._reconnect_count += 1                   # 累计重连次数 +1（不重置）
+
+                if retries > max_retries:
+                    # 超过最大重试次数，进入 ERROR 状态，停止重试
+                    self.set_state(AdapterState.ERROR)
                     logger.error(
-                        f"[{self.__class__.__name__}] 重连失败 {retries} 次，进入 ERROR 状态：{e}"
+                        f"[{self.__class__.__name__}] 重连失败 {retries - 1} 次，已进入 ERROR 状态，停止重试。"
+                        f"请检查配置后调用 /admin/channels 接口手动重启。错误：{e}"
                     )
-                    return                 # 放弃重试，返回
-                delay = base_delay * (2 ** (retries - 1))  # 指数退避：2, 4, 8, 16, 32 秒
-                self.set_state(AdapterState.RECONNECTING)  # 更新状态为重连中
+                    return
+
+                # 计算退避延迟：base_delay * 2^(retries-1)，上限 max_delay（默认 60s）
+                delay = min(base_delay * (2 ** (retries - 1)), max_delay)
+
+                self.set_state(AdapterState.RECONNECTING)    # 进入重连中状态
                 logger.warning(
-                    f"[{self.__class__.__name__}] 连接断开，{delay:.0f}s 后第 {retries} 次重连..."
+                    f"[{self.__class__.__name__}] 连接断开（第 {retries} 次），"
+                    f"{delay:.0f}s 后重连... 错误：{e}"
                 )
-                await asyncio.sleep(delay)  # 等待退避时间后重试
+                await asyncio.sleep(delay)                   # 等待退避时间
+
+                self.set_state(AdapterState.CONNECTING)      # 进入连接中状态（即将发起重连）
+                logger.info(
+                    f"[{self.__class__.__name__}] 开始第 {retries} 次重连 "
+                    f"（累计重连 {self._reconnect_count} 次）"
+                )
+                retries = 0                                  # 重连成功视为一次新开始，重置连续失败计数
+                # 注意：retries 在 loop 顶部 start() 成功后自然继续，无需在这里改

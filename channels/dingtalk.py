@@ -337,38 +337,39 @@ class DingTalkAdapter(ChannelAdapter):
         }
 
         # 根据 message_type 构建钉钉 API 请求体
+        # 注意：钉钉 batchSend API 的 msgParam 格式与 webhook 格式不同！
+        # 参考文档：https://open.dingtalk.com/document/orgapp/types-of-messages-sent-by-robots
         if message.message_type == "markdown":
             # Markdown 消息：适合格式化输出（代码块、列表等）
             msg_body = {
-                "msgtype": "markdown",
-                "markdown": {
-                    "title": message.text.split("\n")[0][:20],  # 取第一行前 20 字作为 title
-                    "text": message.text,      # 完整 Markdown 内容
-                },
+                "title": message.text.split("\n")[0][:20],  # 取第一行前 20 字作为 title
+                "text": message.text,      # 完整 Markdown 内容
             }
+            msg_key = "sampleMarkdown"
         elif message.message_type == "card" and message.card_actions:
             # ActionCard：带按钮列表的交互卡片（用户点击按钮可触发后续操作）
             msg_body = {
-                "msgtype": "action_card",
-                "actionCard": {
-                    "title": message.text.split("\n")[0][:20],  # 卡片标题
-                    "text": message.text,      # 卡片内容
-                    "btnOrientation": "1",     # 按钮横向排列（1=横向，0=纵向）
-                    "btns": [
-                        {"title": a["title"], "actionURL": a.get("value", a["title"])}
-                        for a in message.card_actions  # 遍历按钮列表构建
-                    ],
-                },
+                "title": message.text.split("\n")[0][:20],  # 卡片标题
+                "text": message.text,      # 卡片内容
+                "btnOrientation": "1",     # 按钮横向排列（1=横向，0=纵向）
+                "btns": [
+                    {"title": a["title"], "actionURL": a.get("value", a["title"])}
+                    for a in message.card_actions  # 遍历按钮列表构建
+                ],
             }
+            msg_key = "sampleActionCard"
         else:
             # 默认：纯文本消息
-            msg_body = {"msgtype": "text", "text": {"content": message.text}}
+            msg_body = {
+                "content": message.text,   # 钉钉 sampleText 格式：直接用 content 字段
+            }
+            msg_key = "sampleText"
 
         # 构建完整请求体（钉钉 oToMessages/batchSend API 格式）
         payload = {
             "robotCode": self.robot_code,      # 机器人 robotCode（必填）
             "userIds": [message.user_id],      # 接收者列表（单聊只有一个）
-            "msgKey": "sampleText",            # 消息类型 key（钉钉 API 要求）
+            "msgKey": msg_key,                 # 消息类型 key（根据消息类型动态设置）
             "msgParam": json.dumps(msg_body),  # msgParam 是 JSON 字符串（不是对象！）
         }
 

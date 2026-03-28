@@ -16,3 +16,11 @@ test_approval.sh
 
 # 备份代码目录（不提交到 GitHub）
 bakcode/
+
+# 备份文件（不提交）
+*bak.py
+*upgrade12bak.py
+*upgrade13bak.py
+
+# 数据库文件（不提交）
+data/*.db

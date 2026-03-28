@@ -162,6 +162,10 @@ def _fallback_search(keyword: str, top_k: int = 5) -> list[dict]:
     keyword_lower = keyword.lower()  # 小写化，实现大小写不敏感搜索
 
     for md_file in sorted(MEMORY_DIR.glob("*.md"), reverse=True):
+        # Upgrade16 修复：跳过 MEMORY.md（摘要文件，不是日记记忆文件）
+        # MEMORY.md 的 "## 用户信息" 等标题行会被误解析为记忆条目
+        if md_file.name == "MEMORY.md":
+            continue
         # reverse=True：从最新日期的文件开始搜索，最相关的（最近的）优先
         for line in md_file.read_text(encoding="utf-8").splitlines():
             if not line.startswith("## "):
@@ -203,7 +207,7 @@ def memory_write(category: str, content: str) -> bool:
         ## HH:MM [category] content
 
     示例行：
-        ## 14:23 [user_info] 用户叫 allen，喜欢 Python
+        ## 14:23 [user_info] 用户叫 Haixu，喜欢 Python
 
     为什么用 "## HH:MM" 格式？
     → 在 Markdown 里渲染为二级标题，带时间戳方便追溯
@@ -277,6 +281,10 @@ def memory_load_recent(limit: int = 10) -> list[dict]:
 
     # 按日期倒序遍历所有 Markdown 文件（最新的文件先处理）
     for md_file in sorted(MEMORY_DIR.glob("*.md"), reverse=True):
+        # Upgrade16 修复：跳过 MEMORY.md（摘要文件，不是日记记忆文件）
+        # MEMORY.md 的 "## 用户信息" 等标题行会被误解析为 [unknown] 垃圾记忆
+        if md_file.name == "MEMORY.md":
+            continue
         lines = md_file.read_text(encoding="utf-8").splitlines()
         # 只取以 "## " 开头的行（记忆条目行，跳过空行和其他 Markdown 内容）
         entries = [line for line in lines if line.startswith("## ")]
@@ -321,7 +329,7 @@ async def memory_flush_recent(messages: list[dict], llm_client) -> list[dict]:
 
     LLM 输出要求：
     [
-      {"category": "user_info", "content": "用户叫 allen"},
+      {"category": "user_info", "content": "用户叫 Haixu"},
       {"category": "preference", "content": "用户喜欢 Python"}
     ]
     """

@@ -42,3 +42,6 @@ watchdog>=4.0.0
 
 # Upgrade 12 新增：工具参数 JSON Schema 校验
 jsonschema>=4.0.0
+
+# Upgrade 14 新增：chromadb 向量数据库
+chromadb>=0.4.0

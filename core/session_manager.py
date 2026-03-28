@@ -103,11 +103,20 @@ class SessionManager:
         """
         把基础 System Prompt 和当前最新记忆拼接，生成完整 System Prompt。
         每次创建新 Session 时调用（在 Session 存续期间不重建，避免破坏对话连贯性）。
+
+        Upgrade16 修复：不再使用启动时的快照，而是实时重新调用 build_base_system_prompt()
+        读取最新的 MEMORY.md 内容，确保 memory_summary_update 写入后立即生效。
         """
+        # 实时读取最新的 base_system_prompt（包含最新的 MEMORY.md 内容）
+        # 为什么不用 self._base_system_prompt？因为它是启动时的快照，
+        # 如果 LLM 在运行期间调用了 memory_summary_update 更新了 MEMORY.md，快照不会更新
+        from server import build_base_system_prompt  # 延迟导入避免循环依赖
+        fresh_base_prompt = build_base_system_prompt()  # 每次都实时读 MEMORY.md
+
         recent_memories = memory_load_recent(limit=MEMORY_INJECT_LIMIT)
 
         if not recent_memories:
-            return self._base_system_prompt  # 没有记忆，直接返回基础 Prompt
+            return fresh_base_prompt  # 没有记忆，直接返回最新的基础 Prompt
 
         # 每条记忆格式化为 "- [分类] 内容" 的列表项
         memory_lines = [
@@ -117,7 +126,7 @@ class SessionManager:
         memory_block = "\n".join(memory_lines)
 
         return (
-            f"{self._base_system_prompt}\n\n"
+            f"{fresh_base_prompt}\n\n"
             f"## 已知背景信息（来自长期记忆）\n"
             f"{memory_block}"
         )
@@ -215,6 +224,11 @@ class SessionManager:
         """
         from core.memory_store import memory_search, memory_load_recent  # 局部 import，避免循环引用
 
+        # Upgrade16 修复：实时读取最新 base_system_prompt（包含最新 MEMORY.md）
+        # 而不是使用 self._base_system_prompt 启动快照
+        from server import build_base_system_prompt
+        fresh_base_prompt = build_base_system_prompt()
+
         try:
             import tiktoken  # Upgrade02 已安装：用于计算 token 数
             enc = tiktoken.get_encoding("cl100k_base")  # GPT-4 / Claude 系列通用的 tokenizer
@@ -246,7 +260,7 @@ class SessionManager:
                 # 真的没有任何记忆，才使用裸基础 Prompt
                 session.messages[0] = {
                     "role": "system",
-                    "content": self._base_system_prompt
+                    "content": fresh_base_prompt
                 }
                 return
             combined = recent
@@ -263,13 +277,13 @@ class SessionManager:
             total_tokens += line_tokens
 
         if not memory_lines:
-            session.messages[0] = {"role": "system", "content": self._base_system_prompt}
+            session.messages[0] = {"role": "system", "content": fresh_base_prompt}
             return
 
         # 构建含记忆的完整 System Prompt，替换 session 第一条 system 消息
         memory_block = "\n".join(memory_lines)
         new_system_content = (
-            f"{self._base_system_prompt}\n\n"
+            f"{fresh_base_prompt}\n\n"
             f"## 相关背景信息（来自长期记忆）\n"
             f"{memory_block}"
         )

@@ -77,16 +77,55 @@ class _ProviderClient:
     def name(self) -> str:
         return f"{self.cfg.provider}/{self.cfg.model}"
 
+    @staticmethod
+    def _clean_messages(messages: list[dict]) -> list[dict]:
+        """
+        清洗消息格式，确保兼容不同 LLM 提供商（硅基流动、MiniMax 等）。
+
+        处理规则：
+        - 移除内部字段（_usage 等），LLM API 不识别
+        - assistant 消息含 tool_calls 时，空 content 设为 None
+          （硅基流动要求 content 为 None 而非空字符串 ""）
+        """
+        cleaned = []
+        for msg in messages:
+            # 浅拷贝，移除 _ 开头的内部字段
+            m = {k: v for k, v in msg.items() if not k.startswith("_")}
+            # assistant 消息含 tool_calls 时，空 content 设为 None
+            if m.get("role") == "assistant" and m.get("tool_calls"):
+                if not m.get("content"):
+                    m["content"] = None
+            cleaned.append(m)
+        return cleaned
+
     async def chat(self, messages: list[dict], tools: list[dict] | None = None) -> dict:
         """
         发送对话请求，返回 assistant 消息 dict。
         格式与旧版 LLMClient.chat() 完全一致，保证上层调用方零改动。
         """
+        # Upgrade16 调试：打印发送给 API 的消息，排查硅基流动 API 格式问题
+        import json
+        logger = logging.getLogger(__name__)
+        logger.info(f"[LLMClient] 发送消息数: {len(messages)}")
+        for i, msg in enumerate(messages[-4:]):  # 只打印最后 4 条，避免日志过长
+            role = msg.get("role", "?")
+            content = msg.get("content", "")[:100] if msg.get("content") else "(empty)"
+            tool_calls = msg.get("tool_calls", [])
+            tool_call_id = msg.get("tool_call_id", "")
+            logger.info(f"  [{i}] role={role}, content={content}..., tool_calls={len(tool_calls)}, tool_call_id={tool_call_id}")
+
+        # Upgrade16 修复：清洗消息格式，确保兼容不同 LLM 提供商
+        cleaned_messages = self._clean_messages(messages)
+
+        # Upgrade16 修复：硅基流动 API 不支持 function calling，跳过 tools 参数
+        # 硅基流动的 base_url 特征：siliconflow.cn
+        is_siliconflow = "siliconflow" in (self.cfg.base_url or "")
+
         kwargs: dict = {
             "model": self.cfg.model,
-            "messages": messages,
+            "messages": cleaned_messages,  # 使用清洗后的消息
         }
-        if tools:
+        if tools and not is_siliconflow:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "auto"
 
@@ -115,12 +154,18 @@ class _ProviderClient:
 
     async def stream_chat(self, messages: list[dict], tools: list[dict] | None = None):
         """流式对话，逐块 yield 原始 chunk（供上层重新组装）"""
+        # Upgrade16 修复：清洗消息格式（与 chat() 共用同一逻辑）
+        cleaned_messages = self._clean_messages(messages)
+
+        # Upgrade16 修复：硅基流动 API 不支持 function calling，跳过 tools 参数
+        is_siliconflow = "siliconflow" in (self.cfg.base_url or "")
+
         kwargs: dict = {
             "model": self.cfg.model,
-            "messages": messages,
+            "messages": cleaned_messages,
             "stream": True,
         }
-        if tools:
+        if tools and not is_siliconflow:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "auto"
 
