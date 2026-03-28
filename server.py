@@ -19,6 +19,9 @@ from contextlib import asynccontextmanager  # 异步上下文管理器（FastAPI
 from dotenv import load_dotenv
 load_dotenv()
 
+# Upgrade 13：模型配置加载
+from core.model_config import load_llm_config
+
 # FastAPI 核心组件
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request, HTTPException  # Upgrade05：Request 用于获取客户端 IP；Upgrade09：HTTPException 用于路径安全
 from fastapi.middleware.cors import CORSMiddleware  # CORS 中间件（跨域请求支持）
@@ -661,6 +664,172 @@ async def restart_channel(channel_id: str):
         adapter.start_with_retry(gateway.handle_channel_message)   # 后台异步启动
     )
     return {"status": "restarting", "channel_id": channel_id}      # 返回重启中状态
+
+
+# -- Upgrade 13 新增：模型管理接口 -------------------------------------------
+
+from pydantic import BaseModel
+from typing import List, Optional
+import json
+
+class LLMProvider(BaseModel):
+    id: str  # 唯一标识，如 "minimax", "siliconflow"
+    name: str  # 显示名称，如 "MiniMax"
+    model: str  # 模型名，如 "MiniMax-M2.7"
+    base_url: str
+    api_key_env: str
+    api_key: Optional[str] = ""  # 前端传新 key 时用
+
+class LLMConfigUpdate(BaseModel):
+    primary_id: str  # 选作主模型的 provider id
+    providers: List[LLMProvider]  # 完整模型列表
+
+
+def _load_config_json() -> dict:
+    """读取 config.json 返回 dict"""
+    config_path = Path("config.json")
+    if config_path.exists():
+        with open(config_path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return {}
+
+
+def _save_config_json(cfg: dict):
+    """保存 config.json"""
+    with open("config.json", "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2, ensure_ascii=False)
+
+
+@app.get("/admin/llm-config")
+async def get_llm_config():
+    """
+    获取完整 LLM 配置，包括所有模型列表和当前主模型。
+    用于模型管理页面展示。
+    """
+    from dotenv import load_dotenv
+    load_dotenv()
+    import os
+
+    cfg = load_llm_config()
+    config = _load_config_json()
+    llm_cfg = config.get("llm", {})
+
+    # 构建 provider 列表（包含主模型和备用模型）
+    providers = []
+
+    # 主模型
+    primary = llm_cfg.get("primary", {})
+    if primary:
+        providers.append({
+            "id": "primary",  # 固定 id
+            "name": _get_provider_name(primary.get("base_url", "")),
+            "model": primary.get("model", ""),
+            "base_url": primary.get("base_url", ""),
+            "api_key_env": primary.get("api_key_env", ""),
+            "api_key_set": bool(os.environ.get(primary.get("api_key_env", ""), "")),
+            "is_primary": True,
+        })
+
+    # 备用模型
+    for i, fb in enumerate(llm_cfg.get("fallbacks", [])):
+        providers.append({
+            "id": f"fallback_{i}",
+            "name": _get_provider_name(fb.get("base_url", "")),
+            "model": fb.get("model", ""),
+            "base_url": fb.get("base_url", ""),
+            "api_key_env": fb.get("api_key_env", ""),
+            "api_key_set": bool(os.environ.get(fb.get("api_key_env", ""), "")),
+            "is_primary": False,
+        })
+
+    return {
+        "providers": providers,
+        "primary_id": "primary",  # 当前主模型 id
+    }
+
+
+def _get_provider_name(base_url: str) -> str:
+    """根据 base_url 推断 provider 名称"""
+    if "minimaxi" in base_url:
+        return "MiniMax"
+    elif "siliconflow" in base_url:
+        return "硅基流动"
+    elif "openai" in base_url:
+        return "OpenAI"
+    elif "anthropic" in base_url:
+        return "Anthropic"
+    return "自定义"
+
+
+@app.post("/admin/llm-config")
+async def update_llm_config(update: LLMConfigUpdate):
+    """
+    更新 LLM 配置：切换主模型、添加/修改模型、更新 API Key。
+    """
+    # 读取当前配置
+    config = _load_config_json()
+
+    # 构建新的 llm 配置
+    new_providers = []
+    primary_provider = None
+
+    for p in update.providers:
+        provider = {
+            "provider": "openai",  # 默认使用 openai 兼容格式
+            "model": p.model,
+            "api_key_env": p.api_key_env,
+            "base_url": p.base_url if p.base_url else None,
+        }
+        new_providers.append(provider)
+
+        # 标记主模型
+        if p.id == update.primary_id:
+            primary_provider = provider
+
+    if not primary_provider and new_providers:
+        # 如果没指定主模型，默认第一个
+        primary_provider = new_providers[0]
+
+    # 更新 config.json
+    config["llm"] = {
+        "primary": primary_provider,
+        "fallbacks": [p for p in new_providers if p != primary_provider],
+        "max_retries_per_provider": 2,
+        "retry_delay_seconds": 1.0,
+    }
+
+    _save_config_json(config)
+
+    # 更新 .env 中的 API Keys
+    env_path = Path(".env")
+    env_lines = []
+    if env_path.exists():
+        with open(env_path, "r", encoding="utf-8") as f:
+            env_lines = f.readlines()
+
+    # 提取现有的 env 变量
+    env_dict = {}
+    for line in env_lines:
+        line = line.strip()
+        if line and "=" in line and not line.startswith("#"):
+            key, val = line.split("=", 1)
+            env_dict[key] = val
+
+    # 更新传入的 API Keys
+    for p in update.providers:
+        if p.api_key:  # 只更新非空的 key
+            env_dict[p.api_key_env] = p.api_key
+
+    # 写回 .env
+    with open(env_path, "w", encoding="utf-8") as f:
+        for key, val in env_dict.items():
+            f.write(f"{key}={val}\n")
+
+    # 重新加载环境变量
+    from dotenv import load_dotenv
+    load_dotenv(override=True)
+
+    return {"status": "updated", "message": "配置已更新，请重启服务生效"}
 
 
 if __name__ == "__main__":

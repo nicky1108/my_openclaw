@@ -437,6 +437,171 @@ setInterval(() => {
 }, 30000);
 
 // ═══════════════════════════════════════════════════════
+// Upgrade 13 新增：模型管理弹窗逻辑
+// ═══════════════════════════════════════════════════════
+
+const settingsModal = document.getElementById("settings-modal");
+const providersListEl = document.getElementById("providers-list");
+
+// 当前配置状态
+let currentProviders = [];
+let selectedPrimaryId = null;
+
+// 打开设置弹窗并加载当前配置
+async function openSettings() {
+    settingsModal.classList.add("show");
+    await loadConfig();
+}
+
+// 加载配置
+async function loadConfig() {
+    try {
+        const resp = await fetch("/admin/llm-config");
+        const data = await resp.json();
+
+        currentProviders = data.providers || [];
+        selectedPrimaryId = data.primary_id;
+
+        renderProvidersList();
+    } catch (e) {
+        console.error("加载配置失败:", e);
+        providersListEl.innerHTML = '<div class="error">加载失败，请刷新重试</div>';
+    }
+}
+
+// 渲染模型列表
+function renderProvidersList() {
+    if (currentProviders.length === 0) {
+        providersListEl.innerHTML = '<div class="empty">暂无配置模型</div>';
+        return;
+    }
+
+    providersListEl.innerHTML = currentProviders.map(p => `
+        <div class="provider-item ${p.is_primary ? 'primary' : ''} ${p.id === selectedPrimaryId ? 'selected' : ''}"
+             data-id="${p.id}">
+            <input type="radio" name="primary" class="provider-radio"
+                   ${p.id === selectedPrimaryId ? 'checked' : ''}
+                   onchange="selectPrimary('${p.id}')">
+            <div class="provider-info">
+                <span class="provider-name">${p.name}</span>
+                ${p.is_primary ? '<span class="provider-badge">主模型</span>' : ''}
+                <div class="provider-model">${p.model}</div>
+            </div>
+            <span class="provider-status ${p.api_key_set ? 'set' : 'unset'}">
+                ${p.api_key_set ? '✅ 已配置' : '❌ 未配置'}
+            </span>
+        </div>
+    `).join('');
+
+    // 绑定点击事件
+    providersListEl.querySelectorAll('.provider-item').forEach(item => {
+        item.addEventListener('click', (e) => {
+            if (e.target.type !== 'radio') {
+                const radio = item.querySelector('input[type="radio"]');
+                radio.checked = true;
+                selectPrimary(item.dataset.id);
+            }
+        });
+    });
+}
+
+// 选择主模型
+function selectPrimary(id) {
+    selectedPrimaryId = id;
+    renderProvidersList();
+}
+
+// 添加新模型
+function addNewModel() {
+    const name = document.getElementById("new-model-name").value.trim();
+    const model = document.getElementById("new-model-id").value.trim();
+    const baseUrl = document.getElementById("new-base-url").value.trim();
+    const apiKeyEnv = document.getElementById("new-api-key-env").value.trim();
+    const apiKey = document.getElementById("new-api-key").value.trim();
+
+    if (!name || !model || !baseUrl || !apiKeyEnv) {
+        alert("请填写所有必填项");
+        return;
+    }
+
+    // 生成唯一 id
+    const id = "custom_" + Date.now();
+
+    currentProviders.push({
+        id: id,
+        name: name,
+        model: model,
+        base_url: baseUrl,
+        api_key_env: apiKeyEnv,
+        api_key: apiKey,
+        api_key_set: !!apiKey,
+        is_primary: false,
+    });
+
+    // 清空表单
+    document.getElementById("new-model-name").value = "";
+    document.getElementById("new-model-id").value = "";
+    document.getElementById("new-base-url").value = "";
+    document.getElementById("new-api-key-env").value = "";
+    document.getElementById("new-api-key").value = "";
+
+    renderProvidersList();
+}
+
+// 保存配置
+async function saveSettings() {
+    if (!selectedPrimaryId) {
+        alert("请选择一个主模型");
+        return;
+    }
+
+    try {
+        const resp = await fetch("/admin/llm-config", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                primary_id: selectedPrimaryId,
+                providers: currentProviders,
+            }),
+        });
+
+        if (resp.ok) {
+            const data = await resp.json();
+            alert(data.message || "配置已保存");
+            closeSettings();
+        } else {
+            const err = await resp.json();
+            alert("保存失败: " + (err.detail || "未知错误"));
+        }
+    } catch (e) {
+        console.error("保存配置失败:", e);
+        alert("保存失败: " + e.message);
+    }
+}
+
+// 关闭设置弹窗
+function closeSettings() {
+    settingsModal.classList.remove("show");
+}
+
+// 点击弹窗背景关闭
+settingsModal.addEventListener("click", (e) => {
+    if (e.target === settingsModal) {
+        closeSettings();
+    }
+});
+
+// 事件绑定
+document.getElementById("settings-btn").addEventListener("click", openSettings);
+document.getElementById("settings-cancel-btn").addEventListener("click", closeSettings);
+document.getElementById("settings-save-btn").addEventListener("click", saveSettings);
+document.getElementById("add-model-btn").addEventListener("click", addNewModel);
+
+// 审批弹窗按钮事件绑定
+document.getElementById("approval-reject-btn").addEventListener("click", () => respondApproval(false));
+document.getElementById("approval-allow-btn").addEventListener("click", () => respondApproval(true));
+
+// ═══════════════════════════════════════════════════════
 // 启动
 // ═══════════════════════════════════════════════════════
 connect();

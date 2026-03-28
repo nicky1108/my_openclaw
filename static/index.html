@@ -16,9 +16,10 @@
 <!-- 顶部导航栏 -->
 <header>
     <h1>🤖 My OpenClaw</h1>
-    <div>
+    <div class="header-right">
         <span id="status-dot"></span>
         <span id="status-text">连接中...</span>
+        <button id="settings-btn">⚙️ 设置</button>
     </div>
 </header>
 
@@ -54,8 +55,41 @@
         <p><strong>命令：</strong><code id="approval-command"></code></p>
         <p><strong>用途：</strong><span id="approval-explanation"></span></p>
         <div class="approval-buttons">
-            <button class="btn-reject" onclick="respondApproval(false)">拒绝</button>
-            <button class="btn-allow" onclick="respondApproval(true)">允许执行</button>
+            <button class="btn-reject" id="approval-reject-btn">拒绝</button>
+            <button class="btn-allow" id="approval-allow-btn">允许执行</button>
+        </div>
+    </div>
+</div>
+
+<!-- Upgrade 13 新增：模型管理弹窗（默认隐藏） -->
+<div id="settings-modal">
+    <div class="settings-content">
+        <h3>⚙️ 模型管理</h3>
+
+        <!-- 当前模型列表 -->
+        <div class="section">
+            <h4>已配置模型</h4>
+            <div id="providers-list" class="providers-list">
+                <!-- 动态生成 -->
+            </div>
+        </div>
+
+        <!-- 添加新模型 -->
+        <div class="section">
+            <h4>添加新模型</h4>
+            <div class="add-model-form">
+                <input type="text" id="new-model-name" placeholder="显示名称（如：OpenAI）">
+                <input type="text" id="new-model-id" placeholder="模型ID（如：gpt-4o）">
+                <input type="text" id="new-base-url" placeholder="Base URL（如：https://api.openai.com/v1）">
+                <input type="text" id="new-api-key-env" placeholder="环境变量名（如：OPENAI_API_KEY）">
+                <input type="password" id="new-api-key" placeholder="API Key">
+                <button id="add-model-btn" class="btn-add">➕ 添加模型</button>
+            </div>
+        </div>
+
+        <div class="settings-buttons">
+            <button class="btn-cancel" id="settings-cancel-btn">关闭</button>
+            <button class="btn-save" id="settings-save-btn">保存配置</button>
         </div>
     </div>
 </div>
