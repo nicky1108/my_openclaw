@@ -7,6 +7,128 @@
 
 ---
 
+## [v8.0] - 2026-03-29
+
+### 🚀 重大更新：Web UI 丰富化 + CLI 命令体系 + 分发体系
+
+my_openclaw v8.0 是一个里程碑版本，完成了从"命令行工具"到"完整 Web 应用"的转变，同时建立了完善的分发体系。
+
+---
+
+### ✨ Upgrade 43：Web UI 丰富化
+
+#### 43A：P0 核心视图
+| 组件 | 功能 |
+|------|------|
+| OverviewDashboard | 系统概览仪表盘（状态、会话数、Skill 数、运行时长） |
+| SessionsList | 会话历史列表（话题、消息数、最后活跃时间） |
+| ChatView | 实时聊天界面（WebSocket + 工具调用可视化） |
+
+#### 43B：管理视图
+| 组件 | 功能 |
+|------|------|
+| SkillsManager | Skill 列表展示（名称、描述、工具数量） |
+| CronManager | 定时任务管理（CRUD + 启停控制） |
+
+#### 43C：统计视图
+| 组件 | 功能 |
+|------|------|
+| UsageChart | Token 用量趋势图（按天统计，支持 7/14/30 天范围） |
+| 侧边栏导航 | 整合 7 个视图入口，支持新建对话快捷按钮 |
+
+#### 43D：配置视图
+| 组件 | 功能 |
+|------|------|
+| LLMSettings | LLM 模型管理（列表、切换主模型、测试连通性） |
+| ChannelSettings | 渠道配置管理（钉钉/Telegram 参数编辑） |
+
+---
+
+### ✨ Upgrade 44：CLI 命令体系
+
+| 命令 | 功能 |
+|------|------|
+| `python cli.py` | 默认启动 Gateway |
+| `python cli.py --version` | 显示版本号 |
+| `python cli.py gateway start` | 启动 Gateway（前台运行） |
+| `python cli.py gateway stop` | 停止 Gateway |
+| `python cli.py gateway restart` | 重启 Gateway |
+| `python cli.py gateway status` | 查询 Gateway 状态 |
+| `python cli.py doctor` | 系统健康检查（配置/依赖/API Key/端口） |
+| `python cli.py skills list` | 列出已安装 Skill |
+| `python cli.py skills install <source>` | 安装 Skill |
+| `python cli.py memory search <query>` | 搜索记忆 |
+| `python cli.py dashboard` | 打开 Web UI |
+
+---
+
+### ✨ Upgrade 45：分发体系
+
+#### 45A：安装脚本
+| 文件 | 功能 |
+|------|------|
+| `install.sh` | 一键安装脚本（Python 版本检测、虚拟环境、依赖安装） |
+| `pyproject.toml` | 标准依赖声明（核心依赖 + 可选依赖组） |
+| `requirements.txt` | pip 直接安装格式 |
+
+#### 45B：配置向导 + Docker
+| 文件 | 功能 |
+|------|------|
+| `core/setup_checker.py` | 初始化配置检查器 |
+| `web/src/views/SetupWizard.tsx` | Web UI 安装向导（首次使用引导） |
+| `Dockerfile` | 容器镜像构建（Python 3.11-slim + 健康检查） |
+| `docker-compose.yml` | Docker Compose 编排（端口映射 + Volume 持久化） |
+| `.dockerignore` | Docker 构建排除规则 |
+
+---
+
+### 🐛 Bug 修复
+
+| 问题 | 修复方案 |
+|------|----------|
+| CSP 安全头阻止 React 渲染 | 添加 `'unsafe-inline'` 支持内联样式 |
+| 侧边栏导航不显示 | 重新构建前端，更新构建产物 |
+| SessionManager 实例化错误 | 实现全局单例模式（`get_session_manager()`） |
+| 新建对话按钮缺失 | 添加侧边栏和会话列表的"新建对话"入口 |
+| 历史会话无消息 | 添加 `/api/sessions/{id}/history` 接口，ChatView 启动时加载历史 |
+| AI 自称 "Qoder" | System Prompt 注入身份配置（`identity.name`） |
+| 回复前缀 "[Zillent]" 显示异常 | 为 WebSocket 渠道配置空前缀 |
+
+---
+
+### 📁 新增文件
+
+```
+core/
+├── doctor.py           # 健康检查模块
+├── setup_checker.py    # 配置状态检查
+web/src/views/
+├── SetupWizard.tsx     # 安装向导
+├── OverviewDashboard.tsx
+├── SessionsList.tsx
+├── ChatView.tsx
+├── SkillsManager.tsx
+├── CronManager.tsx
+├── UsageChart.tsx
+├── LLMSettings.tsx
+└── ChannelSettings.tsx
+install.sh              # 一键安装
+Dockerfile              # Docker 镜像
+docker-compose.yml      # Docker Compose
+pyproject.toml          # 标准依赖声明
+```
+
+---
+
+### 🔄 架构改进
+
+- **前后端合并**：移除旧的 `static/` 目录，统一使用 React 前端
+- **API 规范化**：所有 REST API 以 `/api/` 为前缀
+- **配置体系**：支持 `config.json` + `.env` 双轨配置
+- **身份系统**：Agent 名称、回复前缀可配置
+
+---
+
 ## [v7.0] - 2026-03-29
 
 ### 🎉 正式版发布

@@ -1,26 +1,64 @@
-data/loop_logs.jsonl
+# Python 虚拟环境和缓存
 .venv/
+venv/
 __pycache__/
 *.pyc
+*.pyo
+*.egg-info/
+.eggs/
+
+# 环境变量文件（包含敏感信息）
 .env
+.env.local
+.env.*.local
+
+# macOS 系统文件
 .DS_Store
+.AppleDouble
+.LSOverride
+
+# 数据目录（运行时生成）
 data/sessions/
 data/memory/
-*.egg-info/
-static/test_approval.html
+data/logs/
+data/message_logs/
+data/thinking_logs/
 .openclaw-sessions/
 .openclaw-memory.json
 memory/
+sessions/
+*.jsonl
+
+# 数据库文件
+data/*.db
+*.db
+
+# 测试和临时文件
 test_output.txt
 test_approval.sh
+static/test_approval.html
 
-# 备份代码目录（不提交到 GitHub）
+# 备份代码目录
 bakcode/
+static_backup/
 
-# 备份文件（不提交）
+# 备份文件
 *bak.py
-*upgrade12bak.py
-*upgrade13bak.py
+*bak.txt
+*bak.md
+*bak.toml
+*bak.json
+*upgrade*bak*
+*_upgrade*bak*
 
-# 数据库文件（不提交）
-data/*.db
+# Node.js 依赖
+web/node_modules/
+
+# 构建产物
+web/dist/*.map
+
+# IDE 配置
+.idea/
+.vscode/
+*.swp
+*.swo

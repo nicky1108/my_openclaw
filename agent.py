@@ -232,8 +232,8 @@ class Agent:
             Agent 的最终文字回复（不含工具调用的那条 assistant 消息内容）
         """
         # Upgrade23：获取会话实例并标记 agent 开始运行
-        from core.session_manager import SessionManager
-        session_manager = SessionManager()
+        from core.session_manager import get_session_manager
+        session_manager = get_session_manager()
         session = await session_manager.get_or_create(session_id)
         session.agent_running = True  # 标记 agent 开始运行
 
@@ -569,8 +569,8 @@ class Agent:
         if next_msg:
             _logger.info(f"[Agent] session {session_id} 自动处理 followup 消息: {next_msg.message_id}")
             # 获取 session 实例
-            from core.session_manager import SessionManager
-            session_manager = SessionManager()
+            from core.session_manager import get_session_manager
+            session_manager = get_session_manager()
             session = await session_manager.get_or_create(session_id)
             # 追加消息到 session
             session.add_user_message(next_msg.content)
@@ -615,8 +615,8 @@ class Agent:
         )
 
         # [Upgrade32 新增] 获取 session 实例，读取 fast_mode 开关供 stream_chat 使用
-        from core.session_manager import SessionManager  # 延迟导入，避免循环依赖
-        _stream_session_mgr = SessionManager()           # 获取 SessionManager 单例
+        from core.session_manager import get_session_manager  # 延迟导入，避免循环依赖
+        _stream_session_mgr = get_session_manager()           # 获取 SessionManager 单例
         _stream_session = _stream_session_mgr.get_session(session_id)  # 查找 session（可能为 None）
         _session_fast_mode = _stream_session.fast_mode if _stream_session else None  # 取 fast_mode 值
 

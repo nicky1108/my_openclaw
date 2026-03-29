@@ -124,6 +124,9 @@
       "response_prefix": "auto",
       "accounts": {
       }
+    },
+    "websocket": {
+      "response_prefix": ""
     }
   },
   "heartbeat": {

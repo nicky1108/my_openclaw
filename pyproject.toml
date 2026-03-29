@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]        # 构建系统依赖
+build-backend = "setuptools.build_meta"       # 构建后端
+
+[project]
+# 项目基本信息
+name = "my-openclaw"                          # 项目名称（PyPI 包名）
+version = "0.1.0"                             # 版本号（语义化版本）
+description = "A Python implementation of an AI Agent system inspired by OpenClaw"  # 项目描述
+readme = "README.md"                          # README 文件路径
+requires-python = ">=3.11"                    # Python 最低版本要求
+
+# 核心依赖（必须安装）
+dependencies = [
+    "openai>=1.0.0",                          # OpenAI API 客户端
+    "httpx>=0.27.0",                          # 异步 HTTP 客户端（web_fetch / Skill 安装等）
+    "aiofiles>=23.0.0",                       # 异步文件 I/O
+    "websockets>=12.0",                       # WebSocket 服务端（Gateway）
+    "fastapi>=0.109.0",                       # Web 框架（Gateway REST API）
+    "uvicorn>=0.27.0",                        # ASGI 服务器
+    "PyYAML>=6.0",                            # YAML 解析（SKILL.md Front Matter）
+    "jsonschema>=4.20.0",                     # JSON Schema 校验（Upgrade 12）
+    "python-dotenv>=1.0.0",                   # .env 文件支持（API Key 管理）
+    "apscheduler>=3.10.0",                    # 定时任务调度器（Upgrade 20）
+]
+
+# 可选依赖组（按功能分类）
+[project.optional-dependencies]
+# 记忆向量搜索（Upgrade 14）
+vector = [
+    "chromadb>=0.4.0",                        # 向量数据库
+    "sentence-transformers>=2.7.0",           # 嵌入模型
+]
+# 文件监听（Upgrade 07 Skill 热重载）
+watch = [
+    "watchfiles>=0.21.0",                     # 文件变化监听
+]
+# Web UI 开发依赖
+web = [
+    "aiohttp-cors>=0.7.0",                    # CORS 支持（Web UI 跨域）
+]
+# 全部可选依赖
+all = [
+    "chromadb>=0.4.0",                        # 向量数据库
+    "sentence-transformers>=2.7.0",           # 嵌入模型
+    "watchfiles>=0.21.0",                     # 文件变化监听
+    "aiohttp-cors>=0.7.0",                    # CORS 支持
+]
+
+# CLI 入口点：安装后可直接用 myclaw 命令
+[project.scripts]
+myclaw = "cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]                                 # 在项目根目录查找包

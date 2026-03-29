@@ -1,0 +1,46 @@
+/* index.css — 全局基础样式
+ * Upgrade43A：替换 Vite 默认样式为 OpenClaw 项目专用基础样式
+ * 提供 CSS Reset + 全局字体 + 根容器布局
+ */
+
+/* CSS Reset：统一浏览器默认样式 */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;          /* 盒模型包含 border 和 padding */
+  margin: 0;                       /* 去除默认外边距 */
+  padding: 0;                      /* 去除默认内边距 */
+}
+
+/* 根元素基础样式 */
+:root {
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;  /* 系统字体栈 */
+  font-size: 16px;                 /* 基础字号 */
+  line-height: 1.5;                /* 行高 */
+  color: #1f2937;                  /* 深灰文字 */
+  background: #f9fafb;             /* 浅灰背景 */
+  -webkit-font-smoothing: antialiased;      /* macOS 字体平滑 */
+  -moz-osx-font-smoothing: grayscale;       /* Firefox 字体平滑 */
+}
+
+/* 去除 body 默认 margin */
+body {
+  margin: 0;                       /* 去除浏览器默认 body margin */
+}
+
+/* 根容器：占满视口 */
+#root {
+  width: 100%;                     /* 占满宽度 */
+  min-height: 100vh;               /* 至少占满视口高度 */
+}
+
+/* 链接基础样式 */
+a {
+  color: inherit;                  /* 继承父元素颜色 */
+  text-decoration: none;           /* 去除下划线 */
+}
+
+/* 按钮基础样式 */
+button {
+  font-family: inherit;            /* 继承字体 */
+}

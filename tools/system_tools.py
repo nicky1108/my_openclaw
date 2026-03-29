@@ -273,8 +273,8 @@ async def set_fast_mode(
         return "错误：未找到当前 session_id"
 
     # 通过 SessionManager 获取当前 session 实例
-    from core.session_manager import SessionManager  # 延迟导入，避免循环依赖
-    session_manager = SessionManager()               # 获取 SessionManager 单例
+    from core.session_manager import get_session_manager  # 延迟导入，避免循环依赖
+    session_manager = get_session_manager()               # 获取 SessionManager 单例
     session = session_manager.get_session(session_id)  # 用 session_id 查找 session
     if not session:                                  # session 不存在时返回错误
         return f"未找到 session: {session_id}"

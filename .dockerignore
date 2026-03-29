@@ -1,0 +1,36 @@
+# .dockerignore — Docker 构建时排除的文件
+# 减小构建上下文体积，加速构建
+
+# Python 缓存和虚拟环境
+__pycache__/
+*.pyc
+venv/
+.venv/
+*.egg-info/
+
+# Node.js（Web UI 源码，已构建到 web/dist/）
+web/node_modules/
+
+# 数据目录（运行时通过 volume 挂载）
+sessions/
+memory/
+
+# Git 和编辑器
+.git/
+.gitignore
+.vscode/
+.idea/
+
+# 备份文件
+*_upgrade*bak*
+*_bak.*
+
+# 环境变量文件（包含敏感信息）
+.env
+*.env
+
+# 文档和日志
+docs/
+data/logs/
+*.md
+!README.md

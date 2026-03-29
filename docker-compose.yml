@@ -1,0 +1,33 @@
+# docker-compose.yml — my_openclaw Docker Compose 编排
+# 用法：docker-compose up -d
+# 停止：docker-compose down
+# 查看日志：docker-compose logs -f
+
+services:
+  # my_openclaw 主服务
+  my_openclaw:
+    # 从当前目录构建镜像（使用 Dockerfile）
+    build: .
+    # 镜像名称
+    image: my_openclaw:latest
+    # 容器名称（方便 docker exec / logs 操作）
+    container_name: my_openclaw
+
+    # 端口映射：宿主机 8765 → 容器 8765
+    ports:
+      - "8765:8765"
+
+    # 数据持久化：把数据目录挂载到宿主机，容器重启后数据不丢失
+    volumes:
+      - ./config.json:/app/config.json       # 配置文件（宿主机编辑，容器内生效）
+      - ./sessions:/app/sessions             # 会话历史数据
+      - ./memory:/app/memory                 # 记忆数据
+      - ./skills:/app/skills                 # 已安装 Skill
+      - ./.env:/app/.env                     # 环境变量文件（API Key 等）
+
+    # 环境变量（也可以写在 .env 文件里，二者取其一即可）
+    env_file:
+      - .env                                 # 从 .env 文件加载环境变量
+
+    # 自动重启策略（意外退出时自动重启，手动 stop 后不重启）
+    restart: unless-stopped

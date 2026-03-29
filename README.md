@@ -19,51 +19,43 @@ My OpenClaw 是一个功能完整的 AI Agent 系统，完整记录了从零开�
 
 ## 🚀 快速开始
 
-### 1. 克隆仓库
+### 一键安装（推荐）
 
 ```bash
 git clone https://github.com/wanghaixu1009/my_openclaw.git
 cd my_openclaw
+bash install.sh
 ```
 
-### 2. 选择版本
-
+安装完成后：
 ```bash
-# V1.0 - 基础架构版本（16个 Step）
-git checkout V1.0
-
-# V2.0 - 工程化版本（9个 Upgrade，推荐）
-git checkout V2.0  # 或保持在 main
+source venv/bin/activate    # 激活虚拟环境
+python cli.py doctor        # 健康检查
+python cli.py gateway start # 启动服务
 ```
 
-### 3. 安装依赖
+### 手动安装
 
 ```bash
-# 创建虚拟环境（推荐）
-python3 -m venv .venv
-source .venv/bin/activate  # Linux/macOS
-# .venv\Scripts\activate  # Windows
-
-# 安装依赖
+# 需要 Python 3.11+
+python3 -m venv venv
+source venv/bin/activate
 pip install -r requirements.txt
+
+# 配置 API Key
+cp config.example.json config.json
+vi config.json  # 填写 api_key
+
+# 启动
+python cli.py gateway start
 ```
 
-### 4. 配置环境变量
+### 快速验证
 
 ```bash
-# 复制示例配置
-cp .env.example .env
-
-# 编辑 .env，填入你的 API Key
-# OPENAI_API_KEY=your-api-key-here
-# OPENAI_BASE_URL=https://api.minimaxi.com/v1  # 或其他兼容 API
-# OPENAI_MODEL=MiniMax-M2.7  # 或其他模型
-```
-
-### 5. 启动服务
-
-```bash
-python main.py
+python cli.py --version    # 显示版本号
+python cli.py doctor       # 健康检查
+python cli.py dashboard    # 打开 Web UI
 ```
 
 服务启动后：

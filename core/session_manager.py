@@ -28,6 +28,22 @@ MEMORY_INJECT_LIMIT = 10
 # 防止记忆条目太多时 System Prompt 超出 token 上限
 MEMORY_TOKEN_BUDGET = 2000
 
+# 全局 SessionManager 单例实例（由 server.py 初始化时设置）
+_session_manager_instance: "SessionManager" = None
+
+
+def set_session_manager(sm: "SessionManager") -> None:
+    """设置全局 SessionManager 单例（由 server.py 调用）"""
+    global _session_manager_instance
+    _session_manager_instance = sm
+
+
+def get_session_manager() -> "SessionManager":
+    """获取全局 SessionManager 单例。如果未初始化则抛出异常。"""
+    if _session_manager_instance is None:
+        raise RuntimeError("SessionManager 未初始化，请确保 server.py 已调用 set_session_manager()")
+    return _session_manager_instance
+
 
 class SessionManager:
     """

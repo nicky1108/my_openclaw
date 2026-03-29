@@ -1,54 +1,35 @@
-annotated-types==0.7.0
-anyio==4.13.0
-certifi==2026.2.25
-distro==1.9.0
-h11==0.16.0
-httpcore==1.0.9
-httpx==0.28.1
-idna==3.11
-jiter==0.13.0
-openai==2.29.0
-pydantic==2.12.5
-pydantic_core==2.41.5
-sniffio==1.3.1
-tqdm==4.67.3
-typing-inspection==0.4.2
-typing_extensions==4.15.0
+# my_openclaw 完整依赖列表
+# 安装：pip install -r requirements.txt
+#
+# 说明：此文件与 pyproject.toml 保持同步，
+#       pyproject.toml 是标准依赖声明，
+#       requirements.txt 方便直接 pip install
 
-# Step 11 新增：HTTP Server 依赖
-fastapi
-uvicorn
-requests
-python-dotenv
+# ── 核心依赖 ──────────────────────────────────
+openai>=1.0.0            # OpenAI API 客户端
+httpx>=0.27.0            # 异步 HTTP 客户端
+aiofiles>=23.0.0         # 异步文件 I/O
+websockets>=12.0         # WebSocket 服务端
+fastapi>=0.109.0         # Web 框架（Gateway REST API）
+uvicorn>=0.27.0          # ASGI 服务器
+PyYAML>=6.0              # YAML 解析（SKILL.md Front Matter）
+jsonschema>=4.20.0       # JSON Schema 校验
+python-dotenv>=1.0.0     # .env 文件支持
+apscheduler>=3.10.0      # Cron 定时任务调度器
 
-# Step 12 新增：WebSocket 依赖
-websockets
-aiofiles
+# ── 可选：文件监听 ────────────────────────────
+watchfiles>=0.21.0       # Skill 热重载文件监听
 
-# Step 14 新增：Skill 插件系统依赖（解析 SKILL.md 的 YAML 头部）
-pyyaml
+# ── 可选：Web UI ──────────────────────────────
+aiohttp-cors>=0.7.0      # CORS 支持（Web UI 跨域）
 
-# Step 16 新增：钉钉 Stream 模式依赖
-dingtalk-stream>=0.24.0
+# ── 可选：向量语义搜索 ────────────────────────
+# chromadb>=0.4.0        # 向量数据库（较大，按需安装）
+# sentence-transformers>=2.7.0  # 嵌入模型（较大，按需安装）
 
-# Upgrade 02 新增：token 计数库（为 Upgrade04 的记忆 flush 做准备）
-tiktoken>=0.7.0
-
-# Upgrade 05 新增：系统密钥链适配器（跨平台 API Key 安全存储）
-keyring>=24.0.0
-
-# Upgrade 07 新增：文件系统监听（Skill 热加载，跨平台 FSEvents/inotify/ReadDirectoryChanges）
-watchdog>=4.0.0
-
-# Upgrade 12 新增：工具参数 JSON Schema 校验
-jsonschema>=4.0.0
-
-# Upgrade 14 新增：chromadb 向量数据库
-chromadb>=0.4.0
-
-# Upgrade 17 新增：网络搜索 + 网页内容获取工具依赖
-ddgs>=9.0.0                 # web_search 工具：DuckDuckGo 搜索（原 duckduckgo_search，v9+ 改名）
-html2text>=2020.1.16       # web_fetch 工具：HTML 转 Markdown（httpx 已在文件头部 pinned）
-
-# Upgrade 20 新增：定时任务调度器（asyncio 兼容，支持 cron/interval/once 三种触发模式）
-apscheduler>=3.10.0
+# ── 其他工具依赖 ──────────────────────────────
+tiktoken>=0.7.0          # token 计数库
+keyring>=24.0.0          # 系统密钥链适配器
+ddgs>=9.0.0              # DuckDuckGo 搜索
+html2text>=2020.1.16     # HTML 转 Markdown
+dingtalk-stream>=0.24.0  # 钉钉 Stream 模式

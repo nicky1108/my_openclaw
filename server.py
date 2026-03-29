@@ -26,7 +26,7 @@ from core.model_config import load_llm_config
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request, HTTPException  # Upgrade05：Request 用于获取客户端 IP；Upgrade09：HTTPException 用于路径安全
 from fastapi.middleware.cors import CORSMiddleware  # CORS 中间件（跨域请求支持）
 from fastapi.staticfiles import StaticFiles          # 静态文件服务
-from fastapi.responses import FileResponse           # 文件响应（返回 index.html）
+from fastapi.responses import FileResponse, HTMLResponse           # 文件响应（返回 index.html）
 
 # Upgrade09：安全响应头中间件
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -75,6 +75,10 @@ from core.builtin_hooks import register_builtin_hooks                           
 
 # 项目根目录绝对路径（作为文件工具和 shell 工具的安全边界）
 BASE_DIR = Path(__file__).parent
+
+# Upgrade43A 新增：记录服务启动时间，用于计算 uptime
+import time as _time                                         # 时间模块，用于记录启动时间戳
+_start_time: float = _time.time()                            # 服务启动时间戳（秒级精度）
 
 # Upgrade09：静态文件目录路径（用于路径安全检查）
 STATIC_DIR = os.path.join(BASE_DIR, "static")
@@ -424,7 +428,17 @@ def build_base_system_prompt() -> str:
     if injection_text:
         identity_section = f"\n{injection_text}\n"
 
+    # 从 config.json 读取身份配置
+    identity_cfg = config.get("identity", {})
+    agent_name = identity_cfg.get("name", "助手")
+    agent_emoji = identity_cfg.get("emoji", "🤖")
+
     return f"""你是一个智能助手，可以使用工具帮助用户完成任务。
+
+## 你的身份
+
+你的名字是「{agent_name}」。当用户问你是谁、你叫什么名字时，请回答你是{agent_name}。
+{agent_emoji} {agent_name} 是一个 AI 助手，专注于帮助用户解决问题、写代码、查资料。
 {identity_section}
 {memory_summary_section}
 ## 重要规则
@@ -730,6 +744,10 @@ async def lifespan(app: FastAPI):
 
     # 创建 SessionManager（管理对话历史，支持持久化）
     session_manager = SessionManager(base_system_prompt=base_system_prompt, session_ttl=3600)
+    
+    # 设置全局 SessionManager 单例（供 agent.py 等模块使用）
+    from core.session_manager import set_session_manager
+    set_session_manager(session_manager)
 
     # Upgrade03：启动时从磁盘恢复历史 Session
     await session_manager.initialize()
@@ -858,11 +876,11 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         response: StarletteResponse = await call_next(request)
 
         # CSP：只允许加载同源资源，WebSocket 允许 ws/wss
-        # script-src 'self' 禁止内联 <script>，只允许 /static/app.js
+        # 'unsafe-inline' 用于支持 React 内联样式和 Vite 注入的脚本
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; "
-            "style-src 'self'; "
-            "script-src 'self'; "
+            "style-src 'self' 'unsafe-inline'; "
+            "script-src 'self' 'unsafe-inline'; "
             "connect-src 'self' ws: wss:;"
         )
 
@@ -905,13 +923,48 @@ app.add_middleware(
 
 @app.get("/")
 async def root():
-    """根路径，返回 Web UI 首页"""
-    # Upgrade09：使用绝对路径构建目标文件路径
-    target = os.path.join(STATIC_DIR, "index.html")
-    return FileResponse(target)  # 直接返回 index.html 文件
+    """根路径，返回 React 前端首页"""
+    # 指向 React 构建产物的 index.html
+    web_index = os.path.join(BASE_DIR, "web", "dist", "index.html")
+    if os.path.exists(web_index):
+        return FileResponse(web_index)
+    else:
+        # 如果构建产物不存在，返回简单的提示页面
+        return HTMLResponse(content="""
+        <html>
+        <head><title>My OpenClaw</title></head>
+        <body>
+            <h1>My OpenClaw</h1>
+            <p>前端页面正在构建中，请稍后刷新...</p>
+            <p><a href="/admin/channels">管理后台</a></p>
+        </body>
+        </html>
+        """, status_code=200)
 
 
 # Upgrade09：自定义静态文件路由，带路径安全检查防止路径遍历攻击
+# 添加 React 构建产物的静态资源路由
+@app.get("/assets/{file_path:path}")
+async def serve_assets(file_path: str):
+    """提供 React 构建的静态资源文件"""
+    # 构建目标文件的完整路径
+    target = os.path.join(BASE_DIR, "web", "dist", "assets", file_path)
+    
+    # 安全检查：确保请求的文件在 web/dist/assets/ 目录内
+    assets_dir = os.path.join(BASE_DIR, "web", "dist", "assets")
+    if not is_within_dir(assets_dir, target):
+        # 路径遍历攻击尝试，返回 403 拒绝
+        raise HTTPException(status_code=403, detail="路径不合法")
+    
+    # 检查文件是否存在
+    if not os.path.isfile(target):
+        raise HTTPException(status_code=404, detail="文件不存在")
+    
+    # 自动推断 Content-Type
+    mime_type, _ = mimetypes.guess_type(target)
+    return FileResponse(target, media_type=mime_type or "application/octet-stream")
+
+
 @app.get("/static/{file_path:path}")
 async def serve_static(file_path: str):
     """提供静态文件，带路径安全检查防止路径遍历攻击"""
@@ -947,6 +1000,140 @@ async def list_skills():
     返回各 Skill 的名称、描述、版本、工具数量、路径、白名单等。
     """
     return {"skills": skill_loader.list_skills()}  # 调用 SkillLoader 的 list_skills 方法
+
+
+# ── Upgrade43A 新增：Web UI 丰富化 REST API 接口 ────────────────────────────
+
+@app.get("/api/overview")
+async def api_overview():
+    """
+    Upgrade43A 新增：系统概览数据接口。
+    返回系统运行状态概览，供 Web UI 的 Overview 仪表盘使用。
+    包含：在线状态、活跃会话数、已安装 Skill 数、运行时长、记忆目录状态。
+    """
+    # 获取会话列表（session_manager 可能尚未初始化）
+    sessions = session_manager.list_sessions() if session_manager else []  # 获取所有活跃会话摘要
+    # 获取 Skill 列表
+    skills = skill_loader.list_skills() if skill_loader else []           # 获取所有已加载 Skill 信息
+    # 计算服务运行时长（当前时间减去启动时间）
+    uptime = int(_time.time() - _start_time)                              # 运行秒数（取整）
+
+    return {
+        "status": "online",                              # Gateway 在线状态（能响应即在线）
+        "session_count": len(sessions),                  # 当前活跃会话数量
+        "skill_count": len(skills),                      # 已安装 Skill 数量
+        "uptime_seconds": uptime,                        # 服务运行时长（秒）
+        "memory_dir_exists": Path("memory").exists(),    # 记忆目录是否存在（判断记忆功能可用性）
+    }
+
+
+@app.get("/api/sessions")
+async def api_sessions():
+    """
+    Upgrade43A 新增：会话列表接口。
+    返回所有 Session 摘要列表，供 Web UI 的 Sessions 历史页面使用。
+    包含：session_id、话题标题、消息数、最后更新时间。
+    按最后更新时间倒序排列。
+    """
+    if not session_manager:
+        # 服务未初始化完成时返回空结果
+        return {"sessions": [], "total": 0}
+
+    # 获取所有会话的摘要数据（to_dict 返回 session_id / topic / message_count / last_active_at 等字段）
+    sessions = session_manager.list_sessions()
+
+    # 构造前端需要的简化列表
+    result = []
+    for s in sessions:
+        result.append({
+            "session_id": s.get("session_id", ""),                      # 会话唯一标识
+            "topic": s.get("topic"),                                     # 话题标题（可能为 None）
+            "message_count": s.get("message_count", 0),                 # 消息条数
+            "updated_at": str(s.get("last_active_at", "")),             # 最后更新时间（转字符串）
+        })
+
+    # 按最后更新时间倒序排列（最新的排前面）
+    result.sort(key=lambda x: x["updated_at"], reverse=True)
+
+    return {"sessions": result, "total": len(result)}
+
+
+@app.get("/api/sessions/{session_id}/history")
+async def api_session_history(session_id: str):
+    """
+    获取指定 Session 的历史消息。
+    返回该 Session 的所有消息记录，供 ChatView 加载历史对话使用。
+    """
+    if not session_manager:
+        return {"messages": [], "session_id": session_id}
+
+    # 获取 Session 实例
+    session = session_manager.get_session(session_id)
+    if not session:
+        return {"messages": [], "session_id": session_id, "error": "Session not found"}
+
+    # 获取消息列表
+    messages = session.get_messages()
+
+    # 转换为前端需要的格式
+    result = []
+    for msg in messages:
+        role = msg.get("role", "unknown")
+        content = msg.get("content", "")
+        # 跳过 system 消息（不需要显示给用户）
+        if role == "system":
+            continue
+        result.append({
+            "role": role,
+            "content": content,
+        })
+
+    return {"messages": result, "session_id": session_id}
+
+
+@app.get("/api/usage")
+async def api_usage(request: Request):
+    """
+    Upgrade43C 新增：Token 使用统计接口。
+    读取 trace.jsonl（Upgrade 31 写入），统计每天的 token 用量和请求数。
+    供 Web UI 的 Usage 趋势图使用。
+    """
+    import json                                        # JSON 解析模块
+    from collections import defaultdict                # 默认值字典
+    from datetime import datetime, timedelta           # 日期时间处理
+
+    # 从 query 参数读取天数，默认 7 天
+    days = int(request.query_params.get("days", "7"))  # 获取 days 参数，默认 7
+    trace_file = Path("trace.jsonl")                   # trace 文件路径
+
+    # 初始化最近 N 天的统计桶（确保没有数据的天也有 0 值）
+    today = datetime.now().date()                      # 获取今天日期
+    daily_stats: dict[str, dict] = {}                  # 日期 -> 统计数据的映射
+    for i in range(days):
+        d = str(today - timedelta(days=i))             # 计算第 i 天前的日期字符串
+        daily_stats[d] = {"date": d, "total_tokens": 0, "requests": 0}  # 初始化当天统计
+
+    if trace_file.exists():
+        # 逐行读取 trace.jsonl（每行是一个 JSON 事件）
+        for line in trace_file.read_text(encoding="utf-8").splitlines():
+            try:
+                event = json.loads(line.strip())       # 解析 JSON 行
+                # 只统计 LLM_COMPLETE 阶段的事件（有 token 数据）
+                if event.get("stage") != "LLM_COMPLETE":
+                    continue                            # 跳过非 LLM 完成事件
+                ts = event.get("timestamp", "")        # 获取时间戳
+                date_str = ts[:10]                      # 取日期部分（YYYY-MM-DD）
+                if date_str in daily_stats:
+                    # 累加 token 数
+                    daily_stats[date_str]["total_tokens"] += event.get("total_tokens", 0)
+                    # 请求数 +1
+                    daily_stats[date_str]["requests"] += 1
+            except Exception:
+                pass  # 解析失败的行跳过，不影响整体统计
+
+    # 按日期升序返回（图表 X 轴从左到右）
+    result = sorted(daily_stats.values(), key=lambda x: x["date"])
+    return {"data": result, "days": days}
 
 
 @app.post("/chat/{session_id}")
@@ -1359,7 +1546,395 @@ async def update_llm_config(update: LLMConfigUpdate):
     return {"status": "updated", "message": "配置已更新，请重启服务生效"}
 
 
-# ── Upgrade29 新增：ACP 协议端点 ────────────────────────────────────────────
+# ── Upgrade43D 新增：配置中心接口（LLM 模型管理 + Channel 渠道配置） ─────────
+
+@app.get("/api/config/llm")
+async def api_config_llm_get():
+    """
+    Upgrade43D 新增：读取 LLM 配置。
+    返回 config.json 中的 llm 段，API Key 脱敏处理（前8位 + ****）。
+    """
+    config = _load_config_json()                             # 读取 config.json
+    llm_config = config.get("llm", {})                       # 获取 llm 配置段
+
+    # 构建返回数据结构（兼容前端期望的格式）
+    result = {
+        "primary_model": llm_config.get("primary", {}).get("model", ""),
+        "fallback_model": llm_config.get("fallbacks", [{}])[0].get("model", "") if llm_config.get("fallbacks") else "",
+        "models": []
+    }
+
+    # 处理主模型
+    primary = llm_config.get("primary", {})
+    if primary:
+        model_data = {
+            "id": "primary",
+            "provider": primary.get("provider", ""),
+            "model_name": primary.get("model", ""),
+            "api_key": _mask_api_key(os.environ.get(primary.get("api_key_env", ""), "")),
+            "base_url": primary.get("base_url", "")
+        }
+        result["models"].append(model_data)
+
+    # 处理备用模型
+    for i, fb in enumerate(llm_config.get("fallbacks", [])):
+        model_data = {
+            "id": f"fallback_{i}",
+            "provider": fb.get("provider", ""),
+            "model_name": fb.get("model", ""),
+            "api_key": _mask_api_key(os.environ.get(fb.get("api_key_env", ""), "")),
+            "base_url": fb.get("base_url", "")
+        }
+        result["models"].append(model_data)
+
+    return {"llm": result}
+
+
+@app.post("/api/config/llm")
+async def api_config_llm_post(request: Request):
+    """
+    Upgrade43D 新增：更新完整的 LLM 配置段。
+    如果 api_key 是 **** 形式，则保留原值，不覆盖。
+    """
+    import json
+    body = await request.json()
+    new_llm = body.get("llm", {})
+
+    config = _load_config_json()
+
+    # 构建新的 llm 配置结构
+    new_config = {
+        "primary": {},
+        "fallbacks": [],
+        "max_retries_per_provider": config.get("llm", {}).get("max_retries_per_provider", 2),
+        "retry_delay_seconds": config.get("llm", {}).get("retry_delay_seconds", 1.0)
+    }
+
+    # 处理模型列表
+    for model in new_llm.get("models", []):
+        model_id = model.get("id", "")
+        api_key = model.get("api_key", "")
+        
+        # 如果是脱敏值，从环境变量恢复原值
+        if "****" in api_key:
+            # 从原配置中查找对应的环境变量名
+            old_llm = config.get("llm", {})
+            if model_id == "primary":
+                env_var = old_llm.get("primary", {}).get("api_key_env", "")
+            else:
+                idx = int(model_id.split("_")[1]) if "_" in model_id else 0
+                env_var = old_llm.get("fallbacks", [{}])[idx].get("api_key_env", "") if idx < len(old_llm.get("fallbacks", [])) else ""
+            api_key = os.environ.get(env_var, "") if env_var else ""
+
+        model_config = {
+            "provider": model.get("provider", ""),
+            "model": model.get("model_name", ""),
+            "base_url": model.get("base_url", ""),
+            "api_key_env": f"API_KEY_{model_id.upper()}"  # 生成环境变量名
+        }
+
+        # 设置环境变量
+        if api_key:
+            os.environ[model_config["api_key_env"]] = api_key
+
+        if model_id == "primary":
+            new_config["primary"] = model_config
+        else:
+            new_config["fallbacks"].append(model_config)
+
+    config["llm"] = new_config
+    _save_config_json(config)
+
+    # 触发热重载（如果可用）
+    try:
+        from core.config_reload import config_reload_manager
+        await config_reload_manager.reload()
+    except Exception:
+        pass
+
+    return {"ok": True}
+
+
+@app.post("/api/config/llm/set_primary")
+async def api_config_llm_set_primary(request: Request):
+    """
+    Upgrade43D 新增：切换主模型（轻量操作）。
+    """
+    body = await request.json()
+    new_primary_id = body.get("model_id", "")
+    if not new_primary_id:
+        return {"error": "model_id 不能为空"}, 400
+
+    config = _load_config_json()
+    llm_config = config.get("llm", {})
+
+    # 查找目标模型
+    target_model = None
+    if new_primary_id == "primary":
+        target_model = llm_config.get("primary", {})
+    else:
+        try:
+            idx = int(new_primary_id.split("_")[1])
+            target_model = llm_config.get("fallbacks", [])[idx] if idx < len(llm_config.get("fallbacks", [])) else {}
+        except (IndexError, ValueError):
+            pass
+
+    if not target_model:
+        return {"error": f"模型 {new_primary_id} 未找到"}, 400
+
+    # 交换主模型和目标模型
+    old_primary = llm_config.get("primary", {})
+    llm_config["primary"] = target_model
+    
+    if new_primary_id != "primary":
+        idx = int(new_primary_id.split("_")[1])
+        llm_config["fallbacks"][idx] = old_primary
+
+    config["llm"] = llm_config
+    _save_config_json(config)
+
+    # 触发热重载
+    try:
+        from core.config_reload import config_reload_manager
+        await config_reload_manager.reload()
+    except Exception:
+        pass
+
+    return {"ok": True, "primary_model": target_model.get("model", "")}
+
+
+@app.post("/api/config/llm/test")
+async def api_config_llm_test(request: Request):
+    """
+    Upgrade43D 新增：测试 LLM 连通性。
+    使用指定 model_id 对应的配置发送测试请求。
+    """
+    import time
+    body = await request.json()
+    model_id = body.get("model_id", "")
+
+    config = _load_config_json()
+    llm_config = config.get("llm", {})
+
+    # 查找目标模型配置
+    target_model = None
+    if model_id == "primary":
+        target_model = llm_config.get("primary", {})
+    else:
+        try:
+            idx = int(model_id.split("_")[1])
+            target_model = llm_config.get("fallbacks", [])[idx] if idx < len(llm_config.get("fallbacks", [])) else {}
+        except (IndexError, ValueError):
+            pass
+
+    if not target_model:
+        return {"ok": False, "error": f"模型 {model_id} 未找到"}
+
+    # 获取 API Key
+    api_key_env = target_model.get("api_key_env", "")
+    api_key = os.environ.get(api_key_env, "")
+    if not api_key:
+        return {"ok": False, "error": "API Key 未配置"}
+
+    provider = target_model.get("provider", "")
+    model_name = target_model.get("model", "")
+    base_url = target_model.get("base_url", "")
+
+    start_ms = int(time.time() * 1000)
+    try:
+        if "minimax" in base_url.lower():
+            import httpx
+            async with httpx.AsyncClient() as client:
+                resp = await client.post(
+                    f"{base_url}/chat/completions",
+                    headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                    json={
+                        "model": model_name,
+                        "messages": [{"role": "user", "content": "Say OK"}],
+                        "max_tokens": 10
+                    },
+                    timeout=10.0
+                )
+                if resp.status_code == 200:
+                    ok = True
+                    error = None
+                else:
+                    ok = False
+                    error = f"HTTP {resp.status_code}: {resp.text}"
+        elif "siliconflow" in base_url.lower():
+            import httpx
+            async with httpx.AsyncClient() as client:
+                resp = await client.post(
+                    f"{base_url}/chat/completions",
+                    headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                    json={
+                        "model": model_name,
+                        "messages": [{"role": "user", "content": "Say OK"}],
+                        "max_tokens": 10
+                    },
+                    timeout=10.0
+                )
+                if resp.status_code == 200:
+                    ok = True
+                    error = None
+                else:
+                    ok = False
+                    error = f"HTTP {resp.status_code}: {resp.text}"
+        else:
+            # 默认使用 OpenAI 兼容接口
+            import httpx
+            async with httpx.AsyncClient() as client:
+                resp = await client.post(
+                    f"{base_url}/chat/completions",
+                    headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                    json={
+                        "model": model_name,
+                        "messages": [{"role": "user", "content": "Say OK"}],
+                        "max_tokens": 10
+                    },
+                    timeout=10.0
+                )
+                if resp.status_code == 200:
+                    ok = True
+                    error = None
+                else:
+                    ok = False
+                    error = f"HTTP {resp.status_code}: {resp.text}"
+    except Exception as e:
+        ok = False
+        error = str(e)
+
+    duration_ms = int(time.time() * 1000) - start_ms
+    return {"ok": ok, "duration_ms": duration_ms, "error": error}
+
+
+def _mask_api_key(key: str) -> str:
+    """API Key 脱敏：前8位 + ****"""
+    if not key:
+        return ""
+    if len(key) <= 8:
+        return "****"
+    return key[:8] + "****"
+
+
+@app.get("/api/config/channels")
+async def api_config_channels_get():
+    """
+    Upgrade43D 新增：读取 Channel 配置。
+    敏感字段（secret/token/key）脱敏处理。
+    """
+    config = _load_config_json()
+    channels = config.get("channels", {})
+
+    # 定义需要脱敏的字段
+    sensitive_fields = {"app_secret", "secret", "token", "app_token", "bot_token", 
+                       "api_key", "encoding_aes_key", "encrypt_key", "app_key"}
+
+    result = {}
+    for channel_name, channel_conf in channels.items():
+        if not isinstance(channel_conf, dict):
+            result[channel_name] = channel_conf
+            continue
+            
+        sanitized = {}
+        for k, v in channel_conf.items():
+            if k in sensitive_fields and isinstance(v, str) and len(v) > 4:
+                sanitized[k] = v[:4] + "****"
+            else:
+                sanitized[k] = v
+        result[channel_name] = sanitized
+
+    return {"channels": result}
+
+
+@app.post("/api/config/channels")
+async def api_config_channels_post(request: Request):
+    """
+    Upgrade43D 新增：更新指定渠道配置。
+    脱敏值（包含 ****）的字段保留原始值。
+    """
+    body = await request.json()
+    channel_name = body.get("channel", "")
+    new_params = body.get("params", {})
+    
+    if not channel_name:
+        return {"error": "channel 字段不能为空"}, 400
+
+    config = _load_config_json()
+    
+    # 获取原配置
+    old_channel = config.get("channels", {}).get(channel_name, {})
+
+    # 处理脱敏字段
+    for k, v in new_params.items():
+        if isinstance(v, str) and "****" in v:
+            new_params[k] = old_channel.get(k, "")
+
+    # 更新配置
+    if "channels" not in config:
+        config["channels"] = {}
+    config["channels"][channel_name] = new_params
+
+    _save_config_json(config)
+
+    # 触发渠道热重载（如果可用）
+    try:
+        from core.channel_manager import channel_manager
+        await channel_manager.reload_channel(channel_name)
+    except Exception:
+        pass
+
+    return {"ok": True}
+
+
+# ── Upgrade45B 新增：初始配置向导 API ──────────────────────────────────
+
+@app.get("/api/setup/status")
+async def api_setup_status():
+    """
+    Upgrade45B 新增：返回初始化配置状态。
+    供安装向导查询当前配置是否完整（api_key、数据目录等）。
+    """
+    from core.setup_checker import get_setup_status  # 导入配置检查器
+    return get_setup_status()                        # 返回配置状态详情
+
+
+@app.post("/api/setup/save")
+async def api_setup_save(request: Request):
+    """
+    Upgrade45B 新增：保存初始配置。
+    接收安装向导提交的配置（api_key 等），写入 config.json。
+    """
+    data = await request.json()                      # 解析请求体 JSON
+    api_key = data.get("api_key", "").strip()        # 获取并清理 api_key
+
+    if not api_key:
+        return {"success": False, "error": "api_key 不能为空"}  # 空值校验
+
+    # 读取现有配置（如果存在），避免覆盖其他已有配置
+    config_file = Path("config.json")                # 配置文件路径
+    config = {}                                      # 默认空配置
+    if config_file.exists():
+        try:
+            config = json.loads(config_file.read_text(encoding="utf-8"))  # 解析现有配置
+        except Exception:
+            pass                                     # 解析失败时使用空字典
+
+    # 写入 api_key（用户在向导中填写的）
+    config["api_key"] = api_key
+
+    # 写回配置文件（格式化 JSON，方便人工编辑）
+    config_file.write_text(
+        json.dumps(config, ensure_ascii=False, indent=2),  # 中文不转义，缩进 2 空格
+        encoding="utf-8",
+    )
+
+    # 创建必要数据目录（如果不存在）
+    for d in ["sessions", "memory", "skills"]:
+        Path(d).mkdir(exist_ok=True)                 # exist_ok=True 已存在时不报错
+
+    return {"success": True, "message": "配置已保存，刷新页面即可使用"}
+
 
 @app.post("/acp")
 async def acp_endpoint(request: Request) -> dict:
