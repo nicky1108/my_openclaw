@@ -26,6 +26,10 @@ from functools import partial  # Upgrade06：用于偏函数绑定，把 gateway
 from fastapi import WebSocket           # FastAPI 的 WebSocket 连接对象
 from core.session_manager import SessionManager  # 会话管理器（Step 10）
 from core.config_loader import get_allowed_origins, load_config  # Upgrade05：读取 CORS 白名单和初始化配置
+from core.queue_manager import queue_manager, QueueManager  # Upgrade23：消息队列管理器
+from core.message_queue import QueueStrategy, QueuedMessage  # Upgrade23：队列策略和消息类型
+from core.hooks import hook_registry, HookEvent, HookContext  # Upgrade25：Hooks 事件体系
+from core.identity import resolve_response_prefix             # Upgrade30：回复前缀解析（身份系统）
 from agent import Agent                          # Agent 核心执行循环（Step 06）
 
 # -- 渠道相关 import（Step 15 新增，Upgrade 08 更新）--------------------------
@@ -112,6 +116,10 @@ class Gateway:
         # Agent 是无状态的（每次 run() 接收独立的 messages），多个 Gateway 共享没有问题
         self._agent = agent
 
+        # Upgrade30：加载全局配置（包含 identity、messages.response_prefix 等身份系统配置）
+        # 在 __init__ 时加载一次，避免每次收消息都重复读文件
+        self._config: dict = load_config()
+
         # _subscribers：session_id → WebSocket 连接列表
         # 记录哪些客户端正在订阅（监听）某个 session 的消息推送
         self._subscribers: dict[str, list[WebSocket]] = {}
@@ -138,6 +146,9 @@ class Gateway:
         self._approval_futures: dict[str, asyncio.Future] = {}
         # 审批会话映射：key = 审批请求 id，value = session_id（知道推给哪个 session 的客户端）
         self._approval_sessions: dict[str, str] = {}
+
+        # ── Upgrade23 新增：消息防抖器（collect 模式用）───────────────────────────
+        self._collect_debouncer = CollectDebouncer(window_ms=2000)  # 2秒防抖窗口
 
     # ─── Upgrade07 新增：全局广播 event 帧（用于 Skill 热加载通知等场景）─────
 
@@ -294,6 +305,10 @@ class Gateway:
         """
         session = await self.session_manager.get_or_create(session_id)  # 获取或创建 Session
 
+        # ── Upgrade27：开始处理用户消息前，记录当前 in-flight 主任务说明 ─────
+        # 这样 /btw 旁路调用才能知道主任务是什么
+        session.in_flight_prompt = message
+
         # ── 记忆注入：根据用户消息内容更新 System Prompt 里的相关记忆块 ──────
         self.session_manager.inject_relevant_memory(session, message)
 
@@ -362,13 +377,27 @@ class Gateway:
             session.add_assistant_message(reply)   # 把 Agent 回复加入对话历史
             await self.session_manager.flush_session(session)  # Agent 回复立即写盘
 
-            # 推送最终回复
+            # Upgrade30：解析 WebSocket 渠道的回复前缀
+            # 渠道 ID 为 "websocket"（与钉钉等外部渠道区分），只查渠道级和全局配置
+            # Web UI 默认 response_prefix 配置为空或不配置时不加前缀，按需在 config.json 开启
+            ws_prefix = resolve_response_prefix(config=self._config, channel="websocket")
+            reply_content = f"{ws_prefix} {reply}" if ws_prefix else reply  # 有前缀则拼接，否则原样
+
+            # 推送最终回复（reply_content 已含可选前缀）
             reply_event = EventFrame(
                 event_type=Method.AGENT_REPLY,
-                data={"content": reply},
+                data={"content": reply_content},  # 使用处理过前缀的内容推送给前端
                 session_id=session_id
             )
             await self._broadcast(session_id, reply_event.to_dict())  # 用 to_dict()，_broadcast 内部会 json.dumps
+
+            # ── Upgrade25：触发 MESSAGE_SENT（消息已发出，发后通知）─────────────────
+            sent_ctx = HookContext(
+                event=HookEvent.MESSAGE_SENT,
+                session_id=session_id,
+                message_content=reply,  # Agent 的回复内容
+            )
+            await hook_registry.emit(HookEvent.MESSAGE_SENT, sent_ctx)  # 不检查 cancelled，消息已发不可撤回
 
         except Exception as e:
             # Agent 执行出错：推送错误事件，不让前端无声无息地等待
@@ -383,6 +412,9 @@ class Gateway:
             # ToolRegistry 使用 _tools 存储 handler，不是 _handlers
             if original_handler:
                 self._agent.registry._tools["execute_command"] = original_handler
+
+            # ── Upgrade27：主任务处理完成后，清空 in_flight_prompt ─────────────────
+            session.in_flight_prompt = None
 
     # ─── Upgrade06 新增：审批请求和响应处理 ────────────────────────────────────
 
@@ -591,11 +623,15 @@ class Gateway:
                 on_compaction=on_compaction,  # Upgrade10：传入 compaction 回调
             )
 
-            # 向所有订阅者广播 Agent 的最终回复
+            # Upgrade30：解析 WebSocket 渠道回复前缀，与 _run_agent 保持一致
+            ws_prefix = resolve_response_prefix(config=self._config, channel="websocket")
+            reply_with_prefix = f"{ws_prefix} {reply}" if ws_prefix else reply  # 有前缀则拼接
+
+            # 向所有订阅者广播 Agent 的最终回复（已含可选前缀）
             await self._broadcast(session_id, {
-                "type": "reply",           # 消息类型：Agent 最终回复
-                "content": reply,          # Agent 回复的文字内容
-                "session_id": session_id,  # 回显 session_id，方便客户端匹配
+                "type": "reply",                  # 消息类型：Agent 最终回复
+                "content": reply_with_prefix,     # 含前缀的回复内容（无前缀时与原始 reply 相同）
+                "session_id": session_id,         # 回显 session_id，方便客户端匹配
             })
 
             # ── Upgrade04 新增：自动 flush 检查 ─────────────────────────────────────
@@ -1035,3 +1071,296 @@ class Gateway:
             user_id=incoming.user_id,         # 发给原用户
             session_id=session_id
         )
+
+    # ─── Upgrade23 新增：消息队列相关方法 ──────────────────────────────────────
+
+    async def handle_incoming_message(
+        self,
+        session_id: str,
+        content: str,
+        metadata: dict | None = None
+    ) -> None:
+        """
+        Upgrade23 新增：统一消息入口，处理消息队列逻辑。
+        Upgrade25 新增：触发 MESSAGE_RECEIVED、COMMAND_SLASH、MESSAGE_PREPROCESSED 事件。
+        根据 agent 运行状态决定直接处理或入队。
+        """
+        # ── Upgrade25：触发 MESSAGE_RECEIVED（最早触发点）──────────────────────────
+        # 构建 HookContext，填入消息相关信息
+        msg_ctx = HookContext(
+            event=HookEvent.MESSAGE_RECEIVED,
+            session_id=session_id,
+            message_content=content,  # hook 可修改此字段
+            message_id=(metadata or {}).get("message_id"),
+            channel_id=(metadata or {}).get("channel_id"),
+            user_id=(metadata or {}).get("user_id"),
+        )
+        # 触发 hook，获取可能被修改的上下文
+        msg_ctx = await hook_registry.emit(HookEvent.MESSAGE_RECEIVED, msg_ctx)
+
+        # 检查是否被 hook 拦截
+        if msg_ctx.cancelled:
+            logger.info(f"[Gateway] 消息被 hook 拦截：session={session_id}")
+            return  # 消息被拦截，不继续处理
+
+        # 使用 hook 可能修改过的消息内容
+        processed_content = msg_ctx.message_content or ""
+
+        # ── Upgrade25：检测斜杠命令 ───────────────────────────────────────────────
+        if processed_content.startswith("/"):
+            # 解析命令名和参数：'/reset foo bar' → cmd_name='reset', cmd_args='foo bar'
+            cmd_parts = processed_content[1:].split(" ", 1)  # 去掉 / 前缀后分割
+            cmd_name = cmd_parts[0].strip() if cmd_parts else ""
+            cmd_args = cmd_parts[1].strip() if len(cmd_parts) > 1 else ""
+
+            # ── Upgrade27：/btw 旁路问答特殊处理 ────────────────────────────────────
+            # /btw 命令不需要走 hook，直接处理，不传给 Agent 主循环
+            if cmd_name.lower() == "btw":
+                btw_question = cmd_args.strip()  # 截取 /btw 后面的侧问题内容
+                if not btw_question:
+                    # /btw 后面没有问题内容，给用户提示
+                    await self._broadcast(session_id, {
+                        "type": "btw_reply",
+                        "content": "请在 /btw 后面输入你的侧问题，例如：/btw 这个格式是什么？"
+                    })
+                    return
+
+                # 导入旁路问答模块（延迟导入，避免循环引用）
+                from core.btw import run_btw_side_question
+                session = await self.session_manager.get_or_create(session_id)
+                try:
+                    # 发起旁路 LLM 调用
+                    # 传入 session.messages 作为背景上下文，传入 in_flight_prompt（如果有正在执行的主任务）
+                    btw_answer = await run_btw_side_question(
+                        session_messages=session.messages if session else [],
+                        question=btw_question,
+                        llm_client=self._agent.llm_client,
+                        in_flight_prompt=getattr(session, "in_flight_prompt", None),
+                    )
+                    # 通过 WebSocket 推送旁路回答，type 标注为 btw_reply（区别于正常 assistant 消息）
+                    # 注意：这里不追加到 session.messages，旁路回答对主任务透明
+                    await self._broadcast(session_id, {
+                        "type": "btw_reply",
+                        "content": btw_answer
+                    })
+                except Exception as e:
+                    logger.error(f"[btw] 旁路问答失败: {e}")
+                    await self._broadcast(session_id, {
+                        "type": "btw_reply",
+                        "content": f"旁路回答失败：{e}"
+                    })
+                return  # 旁路调用完成后直接 return，不执行主任务流程
+            # ── /btw 处理结束 ───────────────────────────────────────────────────────
+
+            # 构建 COMMAND_SLASH 事件的 HookContext
+            cmd_ctx = HookContext(
+                event=HookEvent.COMMAND_SLASH,
+                session_id=session_id,
+                command_name=cmd_name,
+                command_args=cmd_args,
+                message_content=processed_content,
+            )
+            # 触发 hook
+            cmd_ctx = await hook_registry.emit(HookEvent.COMMAND_SLASH, cmd_ctx)
+
+            # 检查是否被 hook 处理（拦截）
+            if cmd_ctx.cancelled:
+                logger.info(f"[Gateway] 斜杠命令 /{cmd_name} 被 hook 处理，不传给 Agent")
+                return  # 命令已被 hook 处理
+
+        # ── Upgrade25：触发 MESSAGE_PREPROCESSED（进入 Agent 前）──────────────────
+        pre_ctx = HookContext(
+            event=HookEvent.MESSAGE_PREPROCESSED,
+            session_id=session_id,
+            message_content=processed_content,
+            message_id=(metadata or {}).get("message_id"),
+            channel_id=(metadata or {}).get("channel_id"),
+            user_id=(metadata or {}).get("user_id"),
+        )
+        pre_ctx = await hook_registry.emit(HookEvent.MESSAGE_PREPROCESSED, pre_ctx)
+        # 使用最终的消息内容（hook 可能再次修改）
+        final_content = pre_ctx.message_content or ""
+
+        # 获取或创建该会话的消息队列
+        queue = queue_manager.get_or_create(session_id)
+        # 获取会话实例
+        session = await self.session_manager.get_or_create(session_id)
+        # 判断 agent 是否正在运行
+        agent_is_running = session.agent_running
+
+        if not agent_is_running:
+            # agent 空闲：直接处理，不走队列
+            logger.info(f"[Queue] agent 空闲，直接处理消息: {final_content[:50]}...")
+            await self._dispatch_to_agent(session_id, final_content, metadata)
+            return
+
+        # agent 运行中：判断入队策略
+        strategy = self._determine_strategy(final_content, session, queue)
+
+        # COLLECT 策略特殊处理：走防抖器
+        if strategy == QueueStrategy.COLLECT:
+            await self._collect_debouncer.add(
+                session_id=session_id,
+                content=content,
+                flush_callback=self._on_collect_flush
+            )
+            # 通知前端消息已加入缓冲
+            await self._notify_queued(session_id, strategy, queue.queue_size())
+            return
+
+        # 其他策略：构建消息并入队
+        msg = queue_manager.build_message(
+            session_id=session_id,
+            content=final_content,
+            strategy=strategy,
+            metadata=metadata or {}
+        )
+        result = await queue.enqueue(msg)
+        logger.info(f"[Queue] {result}")
+
+        # INTERRUPT 策略：额外发送中断信号
+        if strategy == QueueStrategy.INTERRUPT:
+            session.request_interrupt()
+            logger.info(f"[Queue] 中断请求已发送至 session {session_id}")
+
+        # WebSocket 通知前端入队状态
+        await self._notify_queued(session_id, strategy, queue.queue_size())
+
+    def _determine_strategy(
+        self,
+        content: str,
+        session,
+        queue
+    ) -> QueueStrategy:
+        """
+        根据消息内容判断入队策略。
+        """
+        content_lower = content.lower()
+
+        # 中断关键词检测
+        interrupt_keywords = ["等等", "停止", "取消", "stop", "cancel", "interrupt", "别做了"]
+        if any(kw in content_lower for kw in interrupt_keywords):
+            return QueueStrategy.INTERRUPT
+
+        # 跟进关键词检测
+        followup_keywords = ["完成后", "做完再", "等你做完", "after you finish"]
+        if any(kw in content_lower for kw in followup_keywords):
+            return QueueStrategy.FOLLOWUP
+
+        # 如果 collect buffer 已有消息，继续走 collect 策略
+        if queue.get_collect_buffer_size() > 0:
+            return QueueStrategy.COLLECT
+
+        # 默认转向策略
+        return QueueStrategy.STEER
+
+    async def _on_collect_flush(self, session_id: str, merged_content: str) -> None:
+        """
+        CollectDebouncer 防抖结束后回调：合并的消息入队。
+        """
+        queue = queue_manager.get_or_create(session_id)
+        msg = queue_manager.build_message(
+            session_id=session_id,
+            content=merged_content,
+            strategy=QueueStrategy.COLLECT,
+            metadata={"merged_count": len(merged_content.split("\n"))}
+        )
+        result = await queue.enqueue(msg)
+        logger.info(f"[Queue] Collect 合并后 {result}")
+
+        # 通知前端消息已入队
+        await self._notify_queued(session_id, QueueStrategy.COLLECT, queue.queue_size())
+
+    async def _dispatch_to_agent(
+        self,
+        session_id: str,
+        content: str,
+        metadata: dict | None = None
+    ) -> None:
+        """
+        直接派发消息给 Agent 处理（agent 空闲时调用）。
+        """
+        # 使用 _run_agent 方法处理消息
+        asyncio.create_task(
+            self._run_agent(session_id, content)
+        )
+
+    async def _notify_queued(
+        self,
+        session_id: str,
+        strategy: QueueStrategy,
+        queue_size: int
+    ) -> None:
+        """
+        通过 WebSocket 通知前端消息入队状态。
+        """
+        messages = {
+            QueueStrategy.FOLLOWUP: "消息已排队，agent 完成当前任务后继续处理",
+            QueueStrategy.STEER: "消息将在下一个工具调用检查点生效",
+            QueueStrategy.INTERRUPT: "已发送中断请求，agent 将在下一检查点停止",
+            QueueStrategy.COLLECT: "消息已加入合并缓冲，等待防抖窗口结束",
+        }
+
+        event_data = {
+            "type": "event",
+            "event": "message.queued",
+            "data": {
+                "strategy": strategy.value,
+                "queue_size": queue_size,
+                "message": messages.get(strategy, "消息已入队"),
+            }
+        }
+
+        await self._broadcast(session_id, event_data)
+
+
+class CollectDebouncer:
+    """
+    Upgrade23 新增：消息防抖器。
+    window_ms 内连续多条消息合并成一条处理。
+    """
+
+    def __init__(self, window_ms: int = 2000):
+        self.window_ms = window_ms  # 防抖窗口（毫秒）
+        self._pending: dict[str, list[str]] = {}   # session_id → 缓冲列表
+        self._timers: dict[str, asyncio.Task] = {}  # session_id → 计时任务
+
+    async def add(
+        self,
+        session_id: str,
+        content: str,
+        flush_callback
+    ) -> None:
+        """
+        追加消息并重置计时器。
+        """
+        # 初始化该 session 的缓冲列表
+        if session_id not in self._pending:
+            self._pending[session_id] = []
+        # 追加消息内容
+        self._pending[session_id].append(content)
+
+        # 取消旧计时器（如果存在）
+        if session_id in self._timers:
+            self._timers[session_id].cancel()
+        # 创建新计时器任务
+        self._timers[session_id] = asyncio.create_task(
+            self._flush_after_delay(session_id, flush_callback)
+        )
+
+    async def _flush_after_delay(self, session_id: str, callback) -> None:
+        """
+        等待窗口期结束后合并 flush。
+        """
+        # 等待防抖窗口结束
+        await asyncio.sleep(self.window_ms / 1000)
+        # 取出该 session 的所有待处理消息
+        messages = self._pending.pop(session_id, [])
+        # 清理计时器引用
+        self._timers.pop(session_id, None)
+
+        if messages:
+            # 用换行符合并多条消息
+            merged = "\n".join(messages)
+            # 调用回调函数处理合并后的消息
+            await callback(session_id, merged)

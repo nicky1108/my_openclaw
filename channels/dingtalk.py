@@ -29,6 +29,8 @@ from dingtalk_stream import (
 from channels.base import ChannelAdapter, AdapterState          # 渠道适配器基类 + 状态枚举
 from channels.config import ChannelConfig, ChannelRegistry      # 配置数据类 + 注册中心
 from channels.types import IncomingMessage, OutgoingMessage      # 统一消息格式
+from core.config_loader import load_config                       # 加载 config.json（获取 identity 等配置）
+from core.identity import resolve_ack_reaction, resolve_response_prefix  # 身份系统：解析 ack 表情和回复前缀
 
 logger = logging.getLogger(__name__)       # 当前模块的 logger，日志带上模块名方便定位
 
@@ -98,6 +100,26 @@ class _DingTalkBotHandler(ChatbotHandler):
 
             logger.info(f"[钉钉] 收到消息 | 用户: {user_name}({sender}) | 内容: {clean_text[:50]}")
 
+            # 收到消息后，先发 emoji 表态（告知用户"我收到了"），再开始处理
+            # 这样用户不需要等 agent 完整回复才知道消息被接收，体验更好
+            ack_emoji = resolve_ack_reaction(
+                config=self._adapter._config,  # 从 adapter 持有的配置中读取（包含 identity 和渠道配置）
+                channel="dingtalk",            # 渠道标识符，用于查渠道级配置
+                account_id=sender,             # 消息发送者 ID，用于查账号级配置（最高优先级）
+            )
+            # 获取消息 ID（表态需要知道对哪条消息表态）
+            msg_id = incoming_msg.message_id if hasattr(incoming_msg, "message_id") else ""
+            if msg_id:  # 只有有消息 ID 时才能发表态，没有则跳过
+                # 跨线程提交 ack 表态协程：SDK 在子线程，ack 是 async 方法，需要跨线程调度
+                ack_future = asyncio.run_coroutine_threadsafe(
+                    self._adapter._send_ack_reaction(sender, msg_id, ack_emoji),  # 要执行的协程
+                    self._loop  # 目标事件循环（主线程的 asyncio loop）
+                )
+                try:
+                    ack_future.result(timeout=5)  # 等表态完成，超时 5 秒（表态失败不应阻塞主流程）
+                except Exception as ack_err:
+                    logger.warning(f"[钉钉] ack 表态等待失败（不影响后续处理）: {ack_err}")
+
             # 构建统一 IncomingMessage 格式，传给 Gateway 路由
             msg = IncomingMessage(
                 channel_id="dingtalk",         # 固定渠道标识
@@ -159,6 +181,7 @@ class DingTalkAdapter(ChannelAdapter):
         self._access_token: Optional[str] = None  # 缓存 access_token，避免每次都获取
         self._token_expires_at: float = 0.0    # access_token 过期时间戳
         self._on_message_callback = None       # 消息回调函数（由 start() 注入）
+        self._config: dict = load_config()     # 加载全局配置（包含 identity、messages、channels），供身份系统使用
         self._init_db()                        # 初始化 SQLite 数据库
 
     # -- 类方法：从配置构造实例 ----------------------------------------------------
@@ -336,21 +359,34 @@ class DingTalkAdapter(ChannelAdapter):
             "Content-Type": "application/json",     # 请求体格式
         }
 
+        # 解析回复前缀（按 4 层优先级：账号级 > 渠道级 > 全局 > 无前缀）
+        # 账号级：channels.dingtalk.accounts.<user_id>.response_prefix（最高优先级）
+        # 渠道级：channels.dingtalk.response_prefix
+        # 全局：messages.response_prefix（"auto" 展开为 [Zillent]）
+        prefix = resolve_response_prefix(
+            config=self._config,           # 从持有的全局配置读取
+            channel="dingtalk",            # 渠道标识，用于查渠道级和账号级配置
+            account_id=message.user_id,    # 接收者 user_id，用于查账号级配置
+        )
+        reply_text = message.text          # 原始回复文本
+        if prefix:
+            reply_text = f"{prefix} {reply_text}"  # 前缀 + 空格 + 正文，拼接后再发送
+
         # 根据 message_type 构建钉钉 API 请求体
         # 注意：钉钉 batchSend API 的 msgParam 格式与 webhook 格式不同！
         # 参考文档：https://open.dingtalk.com/document/orgapp/types-of-messages-sent-by-robots
         if message.message_type == "markdown":
             # Markdown 消息：适合格式化输出（代码块、列表等）
             msg_body = {
-                "title": message.text.split("\n")[0][:20],  # 取第一行前 20 字作为 title
-                "text": message.text,      # 完整 Markdown 内容
+                "title": reply_text.split("\n")[0][:20],  # 取第一行前 20 字作为 title（用带前缀的文本）
+                "text": reply_text,        # 完整内容（已含前缀）
             }
             msg_key = "sampleMarkdown"
         elif message.message_type == "card" and message.card_actions:
             # ActionCard：带按钮列表的交互卡片（用户点击按钮可触发后续操作）
             msg_body = {
-                "title": message.text.split("\n")[0][:20],  # 卡片标题
-                "text": message.text,      # 卡片内容
+                "title": reply_text.split("\n")[0][:20],  # 卡片标题（用带前缀的文本）
+                "text": reply_text,        # 卡片内容（已含前缀）
                 "btnOrientation": "1",     # 按钮横向排列（1=横向，0=纵向）
                 "btns": [
                     {"title": a["title"], "actionURL": a.get("value", a["title"])}
@@ -361,7 +397,7 @@ class DingTalkAdapter(ChannelAdapter):
         else:
             # 默认：纯文本消息
             msg_body = {
-                "content": message.text,   # 钉钉 sampleText 格式：直接用 content 字段
+                "content": reply_text,     # 发送带前缀的完整文本（已含 [Zillent] 等前缀）
             }
             msg_key = "sampleText"
 
@@ -386,3 +422,39 @@ class DingTalkAdapter(ChannelAdapter):
                 logger.error(f"[DingTalk] 发送消息失败：{resp.status_code} {resp.text}")
             else:
                 logger.debug(f"[DingTalk] 消息发送成功 -> user_id={message.user_id}")
+
+    # -- 身份系统：ack 表态方法（Upgrade 30 新增）------------------------------------
+
+    async def _send_ack_reaction(self, user_id: str, message_id: str, emoji: str) -> None:
+        """
+        给指定消息发 emoji 表态（使用钉钉互动 API）。
+        表态让用户立即看到"已读"反馈，无需等待 Agent 完整回复。
+        失败不影响主流程（只记录 warning 日志），因为表态是增强体验而非核心功能。
+        """
+        try:
+            token = await self._get_access_token()  # 获取 access_token（带缓存，避免重复请求）
+            headers = {
+                "x-acs-dingtalk-access-token": token,  # 钉钉 API 认证头
+                "Content-Type": "application/json",     # 请求体格式
+            }
+            # 钉钉消息互动 API：POST /v1.0/im/messages/reactions
+            # 文档：https://open.dingtalk.com/document/orgapp/add-message-reactions
+            async with httpx.AsyncClient() as client:
+                resp = await client.post(
+                    "https://api.dingtalk.com/v1.0/im/messages/reactions",  # 表态 API 端点
+                    json={
+                        "msgId": message_id,    # 要表态的消息 ID（从 IncomingMessage 获取）
+                        "reactionType": emoji,  # 表态 emoji（如 👀），由 identity 系统解析
+                        "userId": user_id,      # 发起表态的用户 ID（机器人代表自己）
+                    },
+                    headers=headers,
+                    timeout=5,  # 5 秒超时，表态失败不值得长时间等待
+                )
+            if resp.status_code == 200:
+                logger.debug(f"[钉钉] ack 表态成功: {emoji} → msgId={message_id}")
+            else:
+                # 非 200 记录警告，不抛异常（表态失败不影响后续回复）
+                logger.warning(f"[钉钉] ack 表态返回非 200: {resp.status_code} {resp.text[:100]}")
+        except Exception as e:
+            # 网络异常等问题：只记录警告，不向上抛出，保证主流程不受影响
+            logger.warning(f"[钉钉] ack 表态失败（不影响回复）: {e}")
