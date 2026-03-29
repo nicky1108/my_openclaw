@@ -218,6 +218,13 @@ function handleLegacyMessage(data) {
             sendBtn.disabled = false;
             break;
 
+        // ── Upgrade27 新增：/btw 旁路回答处理 ────────────────────────────────────
+        case "btw_reply":
+            // 旁路回答用灰色/斜体样式，视觉上区分于主对话
+            // 不设置 isProcessing = false，因为主任务可能仍在运行
+            addBtwMessage(data.content);
+            break;
+
         case "error":
             showTyping(false);
             finalizeMessage();
@@ -366,6 +373,24 @@ function addToolMessage(text) {
     div.textContent = text;
     insertBeforeTyping(div);
     scrollToBottom();
+}
+
+// Upgrade27 新增：渲染 /btw 旁路回答消息（灰色斜体，区别于主对话）
+function addBtwMessage(text) {
+    const div = document.createElement("div");
+    // btw 回答使用特殊样式类，通过 CSS 控制外观
+    div.className = "message btw";
+    // 添加 /btw 标签前缀，让用户知道这是旁路回答
+    div.innerHTML = `<span class="btw-label">/btw</span>${escapeHtml(text)}`;
+    insertBeforeTyping(div);
+    scrollToBottom();
+}
+
+// Upgrade27 新增：HTML 转义函数，防止 XSS
+function escapeHtml(text) {
+    const div = document.createElement("div");
+    div.textContent = text;
+    return div.innerHTML;
 }
 
 // 把新消息插入到打字动画 div 之前，保证动画始终在最底部

@@ -37,6 +37,9 @@ from tools.memory import handle_memory_write, handle_memory_search  # Upgrade04 
 
 from core.config_loader import load_config  # Upgrade05：启动时加载配置
 
+# Upgrade33 新增：引入 HeartbeatTask，用于后台定期执行 HEARTBEAT.md 描述的任务
+from core.heartbeat import HeartbeatTask
+
 # 项目根目录绝对路径，作为文件工具和 shell 工具的安全边界
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -134,9 +137,10 @@ async def async_main():
     """
     异步主程序入口：初始化所有模块，使用 Session 管理对话，启动命令行交互。
     Upgrade02：Agent.run() 现在是 async def，需要在 async 函数内 await 调用。
+    Upgrade33：集成 HeartbeatTask，在命令行交互期间后台定期执行心跳任务。
     """
     # Upgrade05：启动时加载 config.json 配置（初始化白名单、provider 等）
-    load_config()
+    config = load_config()
 
     # 初始化各模块
     registry = build_registry()                 # 创建工具注册表
@@ -153,59 +157,88 @@ async def async_main():
         prompt_builder=prompt_builder,   # Upgrade02 新增
     )
 
+    # ── Upgrade33 新增：读取心跳配置并初始化 HeartbeatTask ───────────────────────
+    # 从 config.json 的 "heartbeat" 块读取配置，key 不存在时用空 dict 兜底
+    hb_config = config.get("heartbeat", {})
+    # enabled 默认 True（配置不存在时启用），支持 config 里显式设为 false 来关闭
+    hb_enabled = hb_config.get("enabled", True)
+    # interval_seconds 默认 60 秒，防止配置缺失时心跳过于频繁或永不触发
+    hb_interval = hb_config.get("interval_seconds", 60)
+
+    heartbeat = None  # 心跳实例，disabled 时保持 None，退出时 finally 会跳过 stop()
+    if hb_enabled:
+        # 创建心跳任务实例，注入 LLM 客户端和工具注册表
+        # tool_registry=registry：心跳任务执行时也可以调用已注册的工具（如 write_file）
+        heartbeat = HeartbeatTask(
+            llm_client=llm_client,
+            tool_registry=registry,
+            interval=hb_interval,
+        )
+
     # 创建 SessionManager，传入基础 System Prompt
     session_manager = SessionManager(base_system_prompt=base_system_prompt)
 
     # 为命令行交互创建一个 Session
     session = session_manager.create_session()
-    print(f"=== my_openclaw Upgrade 05 ===")
+    print(f"=== my_openclaw Upgrade 33 ===")
     print(f"会话 ID：{session.session_id}")
-    print("升级内容：安全与配置升级（命令白名单配置化 + API Key 密钥链 + Token 认证 + CORS）")
+    print("升级内容：Heartbeat 心跳任务（定期读取 HEARTBEAT.md 触发独立 LLM 调用）")
     print("输入 'exit' 退出，输入 'sessions' 查看会话信息\n")
 
-    while True:
-        # 在异步上下文中使用同步 input()（命令行交互场景可以接受短暂阻塞）
-        user_input = input("你: ").strip()
+    # 启动心跳后台任务（create_task 不阻塞，主循环继续运行）
+    if heartbeat:
+        await heartbeat.start()
 
-        # 退出命令
-        if user_input.lower() in ("exit", "quit", "q"):
-            print("再见！")
-            break
+    try:
+        while True:
+            # 在异步上下文中使用同步 input()（命令行交互场景可以接受短暂阻塞）
+            user_input = input("你: ").strip()
 
-        # 查看当前会话信息（调试用）
-        if user_input.lower() == "sessions":
-            sessions_info = session_manager.list_sessions()
-            print(f"\n[当前活跃会话]")
-            for s in sessions_info:
-                print(
-                    f"  ID: {s['session_id']} | "
-                    f"消息数: {s['message_count']} | "
-                    f"最后活跃: {int(s['last_active_at'])}"
-                )
-            print()
-            continue
+            # 退出命令
+            if user_input.lower() in ("exit", "quit", "q"):
+                print("再见！")
+                break
 
-        if not user_input:
-            continue
+            # 查看当前会话信息（调试用）
+            if user_input.lower() == "sessions":
+                sessions_info = session_manager.list_sessions()
+                print(f"\n[当前活跃会话]")
+                for s in sessions_info:
+                    print(
+                        f"  ID: {s['session_id']} | "
+                        f"消息数: {s['message_count']} | "
+                        f"最后活跃: {int(s['last_active_at'])}"
+                    )
+                print()
+                continue
 
-        # ── 核心流程：Session 追加用户消息 -> Agent 处理 -> Session 追加回复 ──
+            if not user_input:
+                continue
 
-        # 1. 把用户消息追加到 Session 历史
-        session.add_user_message(user_input)
+            # ── 核心流程：Session 追加用户消息 -> Agent 处理 -> Session 追加回复 ──
 
-        # 2. 从 Session 取完整消息历史
-        messages = session.get_messages()
+            # 1. 把用户消息追加到 Session 历史
+            session.add_user_message(user_input)
 
-        # 3. Upgrade02：await 异步调用 Agent.run()
-        #    on_assistant_message / on_tool_result 回调会自动把中间消息写回 Session
-        response = await agent.run(
-            messages=messages,
-            on_assistant_message=session.add_assistant_message,
-            on_tool_result=session.add_tool_result,
-        )
+            # 2. 从 Session 取完整消息历史
+            messages = session.get_messages()
 
-        # 4. 打印最终回复给用户
-        print(f"\nAgent: {response}\n")
+            # 3. Upgrade02：await 异步调用 Agent.run()
+            #    on_assistant_message / on_tool_result 回调会自动把中间消息写回 Session
+            response = await agent.run(
+                messages=messages,
+                on_assistant_message=session.add_assistant_message,
+                on_tool_result=session.add_tool_result,
+            )
+
+            # 4. 打印最终回复给用户
+            print(f"\nAgent: {response}\n")
+
+    finally:
+        # Agent 退出时（正常 exit 或异常），停止心跳后台任务
+        # 用 finally 确保即使程序异常退出也能正确清理后台任务
+        if heartbeat:
+            await heartbeat.stop()
 
 
 if __name__ == "__main__":

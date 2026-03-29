@@ -1,0 +1,144 @@
+{
+  "safe_commands": [
+    "ls",
+    "pwd",
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "find",
+    "grep",
+    "echo",
+    "cut",
+    "uniq",
+    "tr",
+    "sort",
+    "awk",
+    "sed",
+    "python",
+    "python3",
+    "date",
+    "whoami",
+    "uname",
+    "df",
+    "du",
+    "env"
+  ],
+  "dev_extra_commands": [
+    "git",
+    "pip",
+    "npm",
+    "node",
+    "make",
+    "curl",
+    "wget"
+  ],
+  "allowed_origins": [
+    "http://localhost:3000",
+    "http://localhost:8080",
+    "http://127.0.0.1:3000",
+    "http://127.0.0.1:8080"
+  ],
+  "default_provider": "openai",
+  "llm": {
+    "primary": {
+      "provider": "openai",
+      "model": "MiniMax-M2.7",
+      "api_key_env": "MINIMAX_API_KEY",
+      "base_url": "https://api.minimaxi.com/v1"
+    },
+    "fallbacks": [
+      {
+        "provider": "openai",
+        "model": "deepseek-ai/DeepSeek-V3",
+        "api_key_env": "SILICONFLOW_API_KEY",
+        "base_url": "https://api.siliconflow.cn/v1"
+      }
+    ],
+    "max_retries_per_provider": 2,
+    "retry_delay_seconds": 1.0
+  },
+  "max_concurrent_tools": 5,
+  "thinking": {
+    "enabled": true,
+    "level": "medium",
+    "levels": {
+      "off":    0,
+      "low":    1024,
+      "medium": 8000,
+      "high":   32000,
+      "xhigh":  64000
+    }
+  },
+  "bootstrap_budget": {
+    "enabled": true,
+    "total_limit": 4000,
+    "per_file_limits": {
+      "SOUL.md":     800,
+      "IDENTITY.md": 400,
+      "MEMORY.md":  2000,
+      "USER.md":     400,
+      "AGENTS.md":   800
+    },
+    "encoding": "cl100k_base"
+  },
+  "context_engine": "legacy",
+  "fast_mode": false,
+  "agents": {
+    "defaults": {
+      "models": {
+      }
+    }
+  },
+  "context_engine_options": {
+    "legacy": {
+      "max_messages": 50
+    },
+    "smart": {
+      "recent_k": 20,
+      "semantic_k": 10,
+      "token_budget": 60000
+    }
+  },
+  "acp": {
+    "enabled": true,
+    "trusted_origins": ["127.0.0.1", "localhost"],
+    "task_timeout": 120
+  },
+  "identity": {
+    "name": "Zillent",
+    "emoji": "🤖"
+  },
+  "messages": {
+    "ack_reaction": "👀",
+    "response_prefix": "auto"
+  },
+  "diagnostics": {
+    "trace_enabled": false,
+    "trace_file": "data/logs/trace.jsonl",
+    "trace_include_roles": true
+  },
+  "channels": {
+    "dingtalk": {
+      "ack_reaction": "👀",
+      "response_prefix": "auto",
+      "accounts": {
+      }
+    }
+  },
+  "heartbeat": {
+    "enabled": true,
+    "interval_seconds": 60
+  },
+  "dedup": {
+    "ttl_seconds": 1200
+  },
+  "debounce": {
+    "window_ms": 300
+  },
+  "no_reply_token": "NO_REPLY",
+  "typing": {
+    "enabled": true,
+    "keepalive_seconds": 4
+  }
+}

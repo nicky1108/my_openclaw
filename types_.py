@@ -47,3 +47,18 @@ class ToolDefinition:
     description: str           # 工具用途描述，LLM 读这段文字来判断什么时候该用这个工具
     parameters: ToolParameters # 参数规格，告诉 LLM 调用时需要传哪些参数
     handler: Callable[[dict[str, Any]], Awaitable[ToolResult]] | None = None  # 执行函数（可选，PromptBuilder 不需要它）
+
+
+@dataclass
+class LLMResponse:
+    """
+    LLM 响应数据结构，统一封装各 provider 的返回结果。
+    Upgrade22 新增：加入 thinking 字段，用于存放推理过程（不发给用户，只记日志）。
+
+    设计理由：Agent 层只需消费 text 和 tool_calls，
+    thinking 字段透明存在，Agent 可选择性记日志，不影响现有逻辑。
+    """
+    text: str                    # 最终回答文本（用户可见），来自 message.content
+    tool_calls: list             # 工具调用列表，每项是 dict（含 id/type/function）
+    thinking: str = ""           # 推理过程，默认空字符串（不发给用户，只记日志）；provider 差异在 llm_client 内部抹平
+    finish_reason: str = "stop"  # 结束原因，常见值：stop / tool_calls / length

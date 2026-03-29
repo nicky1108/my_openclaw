@@ -63,7 +63,15 @@ from tools.web_fetch import SKILL_HANDLERS as web_fetch_handlers, SKILL_TOOL_SCH
 from tools.edit import SKILL_HANDLERS as edit_handlers, SKILL_TOOL_SCHEMAS as edit_schemas                  # Upgrade17：精准文件字符串替换工具
 from tools.cron_tools import SKILL_HANDLERS as cron_handlers, SKILL_TOOL_SCHEMAS as cron_schemas           # Upgrade20：定时任务工具（schedule_task / list_tasks / cancel_task）
 from tools.spawn_tools import SKILL_HANDLERS as spawn_handlers, SKILL_TOOL_SCHEMAS as spawn_schemas         # Upgrade21：子代理工具（spawn_agent / spawn_agents_parallel）
+from tools.apply_patch import apply_patch                                                                   # Upgrade24：原子性批量文件操作工具
+from tools.acp_tools import SKILL_HANDLERS as acp_handlers, SKILL_TOOL_SCHEMAS as acp_schemas               # Upgrade29：ACP 跨进程协议工具
+from tools.session_tools import SKILL_HANDLERS as session_handlers, SKILL_TOOL_SCHEMAS as session_schemas   # Upgrade39：Session 状态工具
+from tools.message_tools import SKILL_HANDLERS as message_handlers, SKILL_TOOL_SCHEMAS as message_schemas   # Upgrade40：主动发消息工具
+from tools.agents_tools import SKILL_HANDLERS as agents_handlers, SKILL_TOOL_SCHEMAS as agents_schemas     # Upgrade41：agents_list 工具
+from tools.skill_tools import SKILL_HANDLERS as skill_inst_handlers, SKILL_TOOL_SCHEMAS as skill_inst_schemas  # Upgrade42：skill_install 工具
 from core.cron_manager import cron_manager                                                                 # Upgrade20：定时任务管理器（全局单例）
+from core.hooks import hook_registry                                                                       # Upgrade25：Hooks 事件体系
+from core.builtin_hooks import register_builtin_hooks                                                      # Upgrade25：内置示例 hook
 
 # 项目根目录绝对路径（作为文件工具和 shell 工具的安全边界）
 BASE_DIR = Path(__file__).parent
@@ -271,26 +279,138 @@ def build_registry() -> ToolRegistry:
         spawn_handler = spawn_handlers[spawn_tool_name]        # 对应的处理函数
         _register_from_schema(spawn_tool_name, spawn_handler, [spawn_schema])  # 复用通用注册函数
 
+    # ── Upgrade24 新增：注册 apply_patch 批量文件操作工具 ─────────────────────
+    registry.register(
+        "apply_patch", apply_patch, base_dir=BASE_DIR,
+        description=(
+            "原子性批量文件操作工具。支持在一次调用中同时新增、修改、删除多个文件。"
+            "比多次调用 file_writer/edit 更高效、更安全（原子性）。\n\n"
+            "格式示例：\n"
+            "*** Begin Patch\n"
+            "*** Add File: src/new.py\ndef hello(): pass\n"
+            "*** Update File: src/main.py\n@@ 在 main 末尾\n-    old_call()\n+    hello()\n"
+            "*** Delete File: src/old.py\n"
+            "*** End Patch"
+        ),
+        parameters=[
+            {"name": "patch_text", "type": "string", "description": "完整的 patch 文本，以 '*** Begin Patch' 开头，'*** End Patch' 结尾", "required": True},
+            {"name": "base_dir", "type": "string", "description": "工作目录路径，文件路径相对于此目录（默认 '.'）", "required": False},
+        ],
+    )
+
+    # ── Upgrade29 新增：注册 ACP 跨进程工具（acp_send / acp_abort）────────────
+    # 遍历 acp_tools 的所有 schema，逐个注册到 ToolRegistry
+    for acp_schema in acp_schemas:
+        acp_tool_name = acp_schema["function"]["name"]         # 工具名（如 acp_send）
+        acp_handler = acp_handlers[acp_tool_name]              # 对应的处理函数
+        _register_from_schema(acp_tool_name, acp_handler, [acp_schema])  # 复用通用注册函数
+
+    # ── Upgrade39 新增：注册 Session 状态工具（session_status / sessions_list / sessions_history）──
+    # 遍历 session_tools 的所有 schema，逐个注册到 ToolRegistry
+    for session_schema in session_schemas:
+        session_tool_name = session_schema["name"]              # 工具名（如 session_status）
+        session_handler = session_handlers[session_tool_name]   # 对应的处理函数
+        _register_from_schema(session_tool_name, session_handler, [session_schema])  # 复用通用注册函数
+
+    # ── Upgrade40 新增：注册 message 主动发消息工具 ───────────────────────────────
+    # message 工具支持 send / reply / broadcast / reaction 四种操作
+    for message_schema in message_schemas:
+        message_tool_name = message_schema["function"]["name"]   # 工具名（message）
+        message_handler = message_handlers[message_tool_name]    # 对应的处理函数
+        _register_from_schema(message_tool_name, message_handler, [message_schema])  # 复用通用注册函数
+
+    # ── Upgrade41 新增：注册 agents_list 工具 ───────────────────────────────
+    # agents_list 用于查询系统中所有可用的子 Agent
+    for agents_schema in agents_schemas:
+        agents_tool_name = agents_schema["function"]["name"]     # 工具名（agents_list）
+        agents_handler = agents_handlers[agents_tool_name]      # 对应的处理函数
+        _register_from_schema(agents_tool_name, agents_handler, [agents_schema])  # 复用通用注册函数
+
+    # ── Upgrade42 新增：注册 skill_install 工具 ─────────────────────────────
+    # skill_install 用于安装 Skill（支持 ClawHub slug / GitHub URL / 本地 zip）
+    for skill_inst_schema in skill_inst_schemas:
+        skill_inst_tool_name = skill_inst_schema["function"]["name"]  # 工具名（skill_install）
+        skill_inst_handler = skill_inst_handlers[skill_inst_tool_name]  # 对应的处理函数
+        _register_from_schema(skill_inst_tool_name, skill_inst_handler, [skill_inst_schema])  # 复用通用注册函数
+
     return registry
+
+
+def _load_identity_files() -> dict[str, str]:
+    """
+    加载所有需要注入的身份文件（SOUL.md、IDENTITY.md、USER.md、MEMORY.md、AGENTS.md）
+
+    搜索路径优先级：当前目录 > ~/.workbuddy > memory 目录
+
+    Returns:
+        {file_name: content} dict，只包含实际存在且非空的文件
+    """
+    import pathlib
+
+    # 定义搜索路径（按优先级排序）
+    search_dirs = [
+        pathlib.Path("."),                      # 当前目录
+        pathlib.Path.home() / ".workbuddy",     # 用户 home 目录下的 .workbuddy
+        pathlib.Path("memory"),                 # memory 子目录
+    ]
+
+    # 目标文件列表
+    target_files = ["SOUL.md", "IDENTITY.md", "USER.md", "MEMORY.md", "AGENTS.md"]
+
+    files = {}  # 存储找到的文件内容
+
+    for fname in target_files:
+        for d in search_dirs:
+            path = d / fname
+            if path.exists():
+                try:
+                    content = path.read_text(encoding="utf-8")
+                    if content.strip():  # 只包含非空文件
+                        files[fname] = content
+                    break  # 找到后不再搜索其他目录
+                except Exception:
+                    pass  # 读取失败，继续搜索其他目录
+
+    return files
 
 
 def build_base_system_prompt() -> str:
     """
     返回基础 System Prompt 模板。
     Upgrade 13：读取 memory/MEMORY.md 摘要并注入，追加召回规则和去重规则。
+    Upgrade 26：接入 BootstrapBudget 预算管理，支持多身份文件注入和 token 截断。
+    Upgrade 36：注入 NO_REPLY 静默标记说明（从 config.json 读取，支持自定义）。
     """
-    import pathlib
+    from core.bootstrap_budget import bootstrap_budget
 
-    # ── 读取 MEMORY.md 摘要（始终注入，不依赖搜索）──────────────────────────
-    MEMORY_DIR = pathlib.Path("memory")
-    memory_summary = ""
-    memory_md_path = MEMORY_DIR / "MEMORY.md"
-    if memory_md_path.exists():
-        memory_summary = memory_md_path.read_text(encoding="utf-8").strip()
+    # Upgrade36：从配置读取静默 Token（默认 NO_REPLY，可自定义）
+    # 用于 System Prompt 中告知 LLM 何时可以静默
+    config = load_config()
+    no_reply_token = config.get("no_reply_token", "NO_REPLY")
 
-    # 注入摘要（只在 MEMORY.md 非空时加这段）
+    # ── 加载所有身份文件 ────────────────────────────────────────────────────
+    identity_files = _load_identity_files()
+
+    # ── 使用 BootstrapBudget 构建注入块（支持预算管理和截断）───────────────────
+    injection_text = ""
+    if bootstrap_budget and bootstrap_budget.enabled:
+        # 预算管理已启用，使用预算管理器处理截断
+        injection_text, warnings = bootstrap_budget.build_injection_block(identity_files)
+        # 截断警告写入日志（不显示给用户）
+        for w in warnings:
+            logger.info(f"[Bootstrap Budget] {w}")
+    else:
+        # 预算管理未启用，直接拼接所有文件（旧行为）
+        parts = []
+        for fname, content in identity_files.items():
+            parts.append(f"## {fname}\n{content}")
+        injection_text = "\n\n".join(parts)
+
+    # ── 构建 MEMORY.md 摘要部分（兼容旧版本，如果 MEMORY.md 不在 identity_files 中）───
     memory_summary_section = ""
-    if memory_summary:
+    if "MEMORY.md" in identity_files and not injection_text:
+        # 如果 budget 未启用但 MEMORY.md 存在，使用旧格式
+        memory_summary = identity_files["MEMORY.md"]
         memory_summary_section = f"""
 ## 核心记忆摘要（始终有效，无需搜索）
 
@@ -298,8 +418,23 @@ def build_base_system_prompt() -> str:
 
 """
 
+    # ── 构建最终 System Prompt ──────────────────────────────────────────────
+    # 如果有身份文件注入内容，放在前面
+    identity_section = ""
+    if injection_text:
+        identity_section = f"\n{injection_text}\n"
+
     return f"""你是一个智能助手，可以使用工具帮助用户完成任务。
+{identity_section}
 {memory_summary_section}
+## 重要规则
+
+**用户名字保持原文，不要翻译**：
+- 用户说「我叫 Haixu」，你就记住并称呼他为「Haixu」
+- 绝对不要把「Haixu」翻译成「海旭」或其他中文形式
+- 所有用户提供的英文名、拼音名都保持原样使用
+- **回复中不要对名字使用 Markdown 格式（如 **粗体**），保持纯文本**
+
 ## 工具调用原则
 - 只在需要使用工具时才调用，不要重复调用相同的工具和参数。
 - 如果不需要调用工具，直接回答用户的问题即可。
@@ -372,6 +507,19 @@ def build_base_system_prompt() -> str:
 - **重要**：old_str 必须在文件中唯一存在，否则报错
 - **技巧**：修改前先用 read_file 读取文件内容，确认 old_str 的精确形式
 
+### apply_patch — 批量文件操作（Upgrade 24）
+- **适用**：同时操作多个文件（新增、修改、删除）
+- **优势**：原子性——所有操作要么全部成功，要么全部回滚，不会半成功
+- **使用时机**：
+  - 多文件新建：需要创建 2 个以上新文件时
+  - 跨文件重构：需要同时修改多个文件时
+  - 新增+删除组合：需要新增某文件并删除旧文件时
+- **格式**：以 `*** Begin Patch` 开头，`*** End Patch` 结尾
+  - `*** Add File: <路径>` —— 新增文件，后面跟完整内容
+  - `*** Update File: <路径>` —— 修改文件，后面跟 diff（`-` 删除行，`+` 新增行）
+  - `*** Delete File: <路径>` —— 删除文件
+- **单文件操作**：仍使用 write_file 或 edit 工具
+
 ### run_shell 增强参数（Upgrade 17）
 - **workdir**：指定命令运行的工作目录（如 `/tmp` 或 `src/`）
 - **background**：设为 `true` 后台运行，立即返回 PID，不等待结束
@@ -416,6 +564,21 @@ def build_base_system_prompt() -> str:
 - 多个互不依赖的任务，用 spawn_agents_parallel
 - 不要在简单任务上用 spawn_agent（overhead 太高）
 - 子代理的结果格式：`[子代理结果] agent_id=xxx，状态=成功，结果：...`
+
+## 静默回复规则（Upgrade 36）
+
+当你判断当前情况不需要向用户发送任何消息时，请只输出单词 `{no_reply_token}`，不要输出任何其他内容。
+
+**适用场景**：
+- 你收到的是系统内部消息或任务完成通知，不需要向用户汇报
+- 你已执行完任务但判断用户不需要确认消息
+- 消息来自其他 Bot 或自动化系统，不需要回复
+- 心跳任务执行后无需通知用户
+
+**不适用场景**：
+- 用户的真实提问（即使很简单，也要回答）
+- 需要用户确认的操作
+- 出错时（应该告知错误，而不是静默）
 """
 
 
@@ -520,17 +683,37 @@ async def lifespan(app: FastAPI):
     logger.info("[Server] 正在初始化服务...")
 
     # 加载 config.json（Upgrade 05：初始化白名单、provider 等全局配置）
-    load_config()
+    config = load_config()
+
+    # ── Upgrade26：初始化 Bootstrap 预算管理器 ───────────────────────────────
+    from core.bootstrap_budget import init_bootstrap_budget
+    budget_manager = init_bootstrap_budget(config)
+    if budget_manager.enabled:
+        logger.info(
+            f"Bootstrap 预算管理已启用：total_limit={budget_manager.total_limit} tokens，"
+            f"per_file={budget_manager.per_file_limits}"
+        )
+    else:
+        logger.info("Bootstrap 预算管理已禁用")
 
     # 初始化各核心模块
     tool_registry = build_registry()                           # 创建工具注册表（内置工具）
-    base_system_prompt = build_base_system_prompt()            # 基础 System Prompt
+    base_system_prompt = build_base_system_prompt()            # 基础 System Prompt（预算管理器已初始化）
     llm_client = LLMClient()                                   # LLM 客户端（从环境变量读配置）
     tool_parser = ToolParser()                                 # 工具调用解析器
     prompt_builder = PromptBuilder()                           # 构建 function calling 的 tools 参数
 
     # 注册 Skill 工具到 ToolRegistry（首次加载）
     _register_skill_tools()
+
+    # ── Upgrade25：注册内置 hook ───────────────────────────────────────────────
+    # 可通过参数控制启用哪些内置 hook
+    # 生产环境建议从 config.json 读取配置
+    register_builtin_hooks(
+        enable_message_logger=True,   # 启用消息日志
+        enable_keyword_filter=False,  # 禁用关键词过滤（示例默认禁用）
+        enable_session_stats=True,    # 启用会话统计
+    )
 
     # 创建 Agent（Upgrade07：传入 skill_loader，支持斜杠命令路由）
     agent = Agent(
@@ -540,6 +723,10 @@ async def lifespan(app: FastAPI):
         prompt_builder=prompt_builder,
         skill_loader=skill_loader,                             # Upgrade07：传入 SkillLoader 用于斜杠命令
     )
+
+    # ── Upgrade29：设置 ACP 协议的 Agent 实例 ───────────────────────────────────
+    from core.acp_protocol import set_acp_agent  # 延迟导入避免循环依赖
+    set_acp_agent(agent)  # 将 agent 实例设置给 ACP 协议模块
 
     # 创建 SessionManager（管理对话历史，支持持久化）
     session_manager = SessionManager(base_system_prompt=base_system_prompt, session_ttl=3600)
@@ -911,6 +1098,101 @@ async def restart_channel(channel_id: str):
     return {"status": "restarting", "channel_id": channel_id}      # 返回重启中状态
 
 
+# -- Upgrade25 新增：Hooks 管理接口 -------------------------------------------
+
+@app.get("/admin/hooks")
+async def list_hooks():
+    """
+    列出当前所有已注册的 hook 处理器（调试用）。
+
+    返回格式：
+        {
+            "handlers": {
+                "message:received": ["message_logger_hook", "keyword_filter_hook"],
+                "message:sent": ["message_logger_hook"],
+                "agent:finished": ["session_stats_hook"],
+                ...
+            }
+        }
+    """
+    return {"handlers": hook_registry.list_handlers()}
+
+
+@app.get("/admin/hooks/stats")
+async def get_hook_stats():
+    """
+    获取 hook 相关统计数据（调试用）。
+
+    返回格式：
+        {
+            "session_stats": { "session_id_1": 5, "session_id_2": 3, ... }
+        }
+    """
+    from core.builtin_hooks import get_session_stats
+    return {
+        "session_stats": get_session_stats(),
+    }
+
+
+@app.post("/admin/hooks/reset-stats")
+async def reset_hook_stats():
+    """
+    重置 hook 统计数据。
+    """
+    from core.builtin_hooks import reset_session_stats
+    reset_session_stats()
+    return {"status": "ok", "message": "统计数据已重置"}
+
+
+# -- Upgrade26 新增：Bootstrap 预算管理接口 -----------------------------------
+
+@app.get("/admin/bootstrap-budget")
+async def get_bootstrap_budget_status():
+    """
+    查看当前 bootstrap 预算使用情况（调试用）。
+
+    返回格式：
+        {
+            "enabled": true,
+            "total_limit": 4000,
+            "files": {
+                "SOUL.md": {"tokens": 500, "limit": 800, "usage_pct": 62.5, "truncated": false},
+                "MEMORY.md": {"tokens": 1500, "limit": 2000, "usage_pct": 75.0, "truncated": false}
+            },
+            "warnings": []
+        }
+    """
+    from core.bootstrap_budget import bootstrap_budget
+
+    if not bootstrap_budget or not bootstrap_budget.enabled:
+        return {"enabled": False}
+
+    # 读取当前身份文件
+    identity_files = _load_identity_files()
+
+    # 调用 build_injection_block 获取警告信息
+    _, warnings = bootstrap_budget.build_injection_block(identity_files)
+
+    # 统计每个文件的 token 使用情况
+    file_stats = {}
+    for fname, content in identity_files.items():
+        tokens = bootstrap_budget.count_tokens(content)
+        limit = bootstrap_budget.per_file_limits.get(fname, bootstrap_budget.total_limit)
+        file_stats[fname] = {
+            "tokens": tokens,                                    # 当前 token 数
+            "limit": limit,                                      # 该文件的上限
+            "usage_pct": round(tokens / limit * 100, 1) if limit > 0 else 0,  # 使用百分比
+            "truncated": tokens > limit,                         # 是否超出限制
+        }
+
+    return {
+        "enabled": True,
+        "total_limit": bootstrap_budget.total_limit,
+        "files": file_stats,
+        "warnings": warnings,
+    }
+
+
 # -- Upgrade 13 新增：模型管理接口 -------------------------------------------
 
 from pydantic import BaseModel
@@ -1075,6 +1357,48 @@ async def update_llm_config(update: LLMConfigUpdate):
     load_dotenv(override=True)
 
     return {"status": "updated", "message": "配置已更新，请重启服务生效"}
+
+
+# ── Upgrade29 新增：ACP 协议端点 ────────────────────────────────────────────
+
+@app.post("/acp")
+async def acp_endpoint(request: Request) -> dict:
+    """
+    ACP 消息接收端点。
+
+    接收来自其他 my_openclaw 实例的 ACP 消息（spawn / reply / abort）。
+    安全：检查请求来源 IP 是否在 trusted_origins 白名单内。
+    """
+    # 读取请求来源 IP
+    client_host = request.client.host if request.client else "unknown"  # 获取客户端 IP 地址
+
+    # 读取 trusted_origins 白名单（来自 config.json）
+    config = load_config()  # 加载配置
+    acp_config = config.get("acp", {})  # 获取 acp 配置段
+    if not acp_config.get("enabled", False):  # 检查 ACP 是否启用
+        # ACP 未启用，返回 403
+        raise HTTPException(status_code=403, detail="ACP not enabled")  # 抛出 HTTP 403 异常
+
+    trusted_origins = acp_config.get("trusted_origins", [])  # 获取信任来源列表
+    # 检查来源 IP 是否在白名单中（支持 IP 和 localhost 别名）
+    # 注意：本地开发时 127.0.0.1 和 localhost 始终允许
+    is_localhost = client_host in ("127.0.0.1", "localhost", "::1")  # 判断是否为本地地址
+    if trusted_origins and not is_localhost and client_host not in trusted_origins:
+        # 来源 IP 不在白名单且不是本地地址，拒绝请求
+        raise HTTPException(status_code=403, detail=f"Untrusted origin: {client_host}")  # 抛出 HTTP 403 异常
+
+    # 解析 ACP 消息
+    try:
+        msg = await request.json()  # 异步读取请求体并解析为 JSON
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON")  # JSON 解析失败返回 400
+
+    # 委托给 acp_protocol 处理
+    from core.acp_protocol import receive_acp_message  # 延迟导入避免循环依赖
+    local_port = config.get("port", 8080)  # 获取本地端口，默认 8080
+    local_callback_url = f"http://localhost:{local_port}/acp"  # 构造本地回调 URL
+    result = await receive_acp_message(msg, local_callback_url)  # 调用协议处理函数
+    return result  # 返回处理结果
 
 
 if __name__ == "__main__":

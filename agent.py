@@ -15,13 +15,17 @@ Upgrade 03：
 Upgrade 07：
   1. 新增 skill_loader 依赖：用于斜杠命令路由（/weather 北京 → 直接调用 Skill 工具）
   2. run() 方法开头新增斜杠命令识别逻辑
+Upgrade 28：Context Engine 插件化
+  1. __init__ 里注册 legacy / smart 两个引擎
+  2. _run_impl 里替换 messages[-N:] 截取，改为通过 engine.assemble() 获取上下文
+  3. compaction 触发点前先调用 engine.compact() 询问是否需要压缩
 """
 
 import asyncio  # 并发执行多个工具调用；asyncio.gather / asyncio.Semaphore 均来自这里
 import re       # 正则表达式，用于过滤思考标签
 import inspect  # 运行时判断函数是否是 async 函数
 import logging  # 标准日志库，用于并发工具执行的可观测性日志（Upgrade18 新增）
-from typing import AsyncIterator  # 类型注解：stream_turn 返回异步迭代器
+from typing import AsyncIterator, Optional  # AsyncIterator: stream_turn 返回类型；Optional: Upgrade28 assemble 参数类型
 
 from core.tool_registry import ToolRegistry  # 工具注册表，执行工具并做循环检测
 from core.llm_client import LLMClient        # LLM 客户端，向大模型发请求（Upgrade02 升级为 async）
@@ -29,6 +33,8 @@ from core.tool_parser import ToolParser      # 工具调用解析器（Upgrade02
 from core.prompt_builder import PromptBuilder  # Upgrade02 新增：构建 tools 参数
 from core.compactor import compact_messages, needs_compaction  # Upgrade10 新增：对话历史压缩
 from core.config_loader import load_config   # Upgrade18 新增：从 config.json 读取并发度配置
+from core.queue_manager import queue_manager  # Upgrade23 新增：消息队列管理器
+from core.hooks import hook_registry, HookEvent, HookContext  # Upgrade25：Hooks 事件体系
 
 # 模块级 logger，用于记录工具并发执行的开始/完成日志
 # 为什么用模块级：多个 Agent 实例共享同一 logger，避免每次创建实例都新建 logger
@@ -116,7 +122,48 @@ class Agent:
         # 计数不共享，并发限制形同虚设；实例变量才能在整个 Agent 生命周期内持续限流
         self._tool_sem = asyncio.Semaphore(_max_concurrent)
 
+        # ── Upgrade25 新增：轮次计数器 ────────────────────────────────────────
+        # 记录 Agent 执行的总轮次数，用于 AGENT_* 事件的 turn_index 字段
+        self._turn_count = 0
+
         _logger.info(f"[agent] 并发工具执行初始化：max_concurrent_tools={_max_concurrent}")
+
+        # ── Upgrade28 新增：启动时注册 Context Engine ───────────────────────────────
+        # 从 config.json 读取各引擎的 options，带上配置参数注册
+        # 为什么在 __init__ 里注册而不是模块顶层？
+        # → 确保在 LLMClient / ToolRegistry 初始化完毕后再注册，避免依赖顺序问题
+        _ctx_opts = _cfg.get("context_engine_options", {})  # 读取各引擎的配置选项
+
+        # 注册 legacy 引擎（向后兼容引擎，始终注册）
+        from core.legacy_context_engine import register_legacy_engine
+        _legacy_opts = _ctx_opts.get("legacy", {})  # 读取 legacy 引擎专属配置
+        register_legacy_engine(
+            max_messages=_legacy_opts.get("max_messages", 50)  # 最大消息数，默认 50
+        )
+
+        # 注册 smart 引擎（FTS5 语义检索引擎）
+        from core.smart_context_engine import register_smart_engine
+        _smart_opts = _ctx_opts.get("smart", {})  # 读取 smart 引擎专属配置
+        register_smart_engine(
+            recent_k=_smart_opts.get("recent_k", 20),         # 始终保留最近几条，默认 20
+            semantic_k=_smart_opts.get("semantic_k", 10),     # FTS5 检索补充条数，默认 10
+            token_budget=_smart_opts.get("token_budget", 60000),  # token 预算，默认 60000
+        )
+
+        _logger.info("[agent] Context Engine 注册完成")
+
+        # ── Upgrade41 新增：向 Agent 注册中心注册自己 ─────────────────────────────
+        # 让 agents_list 工具能查询到此 Agent 的存在
+        from core.agent_registry import AgentRegistry  # 延迟导入，避免循环依赖
+        _agent_name = _cfg.get("agent_name", "main")       # 从配置读取 Agent 名称，默认 main
+        _agent_desc = _cfg.get("agent_description", "主 Agent")  # 从配置读取描述
+        _model = _cfg.get("llm", {}).get("primary", {}).get("model", "")  # 从配置读取模型名
+        AgentRegistry.get_instance().register(
+            name=_agent_name,
+            description=_agent_desc,
+            model=_model,
+        )
+        _logger.info(f"[agent] 已注册到 AgentRegistry: name={_agent_name}")
 
     @staticmethod
     async def _invoke_callback(callback, *args) -> None:
@@ -146,6 +193,7 @@ class Agent:
         on_assistant_message=None,
         on_tool_result=None,
         on_compaction=None,  # Upgrade10 新增：compaction 回调
+        session_id: str = "default",  # [Upgrade22 新增] 透传给 llm_client，用于 thinking 日志文件命名
     ) -> str:
         """
         异步处理单轮对话，返回 Agent 的最终文字回复。
@@ -159,6 +207,14 @@ class Agent:
         - 传入 tools 参数开启原生 function calling
         - 工具调用解析改为 self.tool_parser.parse(assistant_message)（传 dict 而非 str）
         - 工具结果消息格式改为 {"role": "tool", "tool_call_id": "..."}
+
+        Upgrade23 变化：
+        - 新增消息队列检查点（steer/interrupt）
+        - 管理 agent_running 运行状态
+
+        Upgrade25 变化：
+        - 触发 AGENT_STARTED / AGENT_FINISHED / AGENT_ERROR 事件
+        - 新增 turn_count 轮次计数
 
         参数：
             messages:             完整消息历史（由 Session 提供），包含 system + 历史
@@ -174,6 +230,70 @@ class Agent:
 
         返回：
             Agent 的最终文字回复（不含工具调用的那条 assistant 消息内容）
+        """
+        # Upgrade23：获取会话实例并标记 agent 开始运行
+        from core.session_manager import SessionManager
+        session_manager = SessionManager()
+        session = await session_manager.get_or_create(session_id)
+        session.agent_running = True  # 标记 agent 开始运行
+
+        # ── Upgrade25：触发 AGENT_STARTED ───────────────────────────────────────
+        start_ctx = HookContext(
+            event=HookEvent.AGENT_STARTED,
+            session_id=session_id,
+            turn_index=self._turn_count,  # 当前轮次
+        )
+        await hook_registry.emit(HookEvent.AGENT_STARTED, start_ctx)
+
+        try:
+            # 调用实际执行逻辑
+            result = await self._run_impl(
+                messages=messages,
+                on_assistant_message=on_assistant_message,
+                on_tool_result=on_tool_result,
+                on_compaction=on_compaction,
+                session_id=session_id,
+                session=session,
+            )
+
+            # ── Upgrade25：触发 AGENT_FINISHED ───────────────────────────────────
+            finish_ctx = HookContext(
+                event=HookEvent.AGENT_FINISHED,
+                session_id=session_id,
+                turn_index=self._turn_count,  # 当前轮次
+            )
+            await hook_registry.emit(HookEvent.AGENT_FINISHED, finish_ctx)
+
+            return result
+        except Exception as e:
+            # ── Upgrade25：触发 AGENT_ERROR ───────────────────────────────────────
+            error_ctx = HookContext(
+                event=HookEvent.AGENT_ERROR,
+                session_id=session_id,
+                turn_index=self._turn_count,  # 当前轮次
+                agent_error=e,  # 异常对象
+            )
+            await hook_registry.emit(HookEvent.AGENT_ERROR, error_ctx)
+            raise  # 继续抛出异常，不吃掉
+        finally:
+            # Upgrade23：无论正常/异常，清除运行标志
+            session.agent_running = False
+            _logger.info(f"[Agent] session {session_id} 运行结束，agent_running 已重置")
+
+            # ── Upgrade25：轮次计数加 1 ─────────────────────────────────────────
+            self._turn_count += 1
+
+    async def _run_impl(
+        self,
+        messages: list[dict],
+        on_assistant_message=None,
+        on_tool_result=None,
+        on_compaction=None,
+        session_id: str = "default",
+        session=None,  # Upgrade23 新增：传入 session 实例
+    ) -> str:
+        """
+        Upgrade23 新增：run 的实际实现，被 run 包装以管理运行状态
         """
         # 重置循环检测器，清除上一轮的调用计数，防止污染本轮
         self.registry.reset_loop_detector()
@@ -214,9 +334,38 @@ class Agent:
 
         # ── 正常 LLM 多轮对话流程（原有逻辑，不变）───────────────────────────
 
+        # ── Upgrade28 新增：通过 Context Engine 组装上下文（替换原来的 messages[-N:] 截取）──
+        # 从 config.json 读取引擎 ID，通过注册表获取引擎实例
+        _cfg_for_engine = load_config()  # 读取配置（config_loader 是单例，不重复 I/O）
+        _engine_id = _cfg_for_engine.get("context_engine", "legacy")  # 默认 legacy 保持向后兼容
+
+        # 提取当前用户 prompt（用于 smart 引擎的语义检索）
+        # 取 messages 最后一条 user 消息的内容；找不到时传 None（引擎会跳过语义检索）
+        _user_prompt: Optional[str] = None
+        for _m in reversed(messages):  # 从末尾往前找，取最近一条 user 消息
+            if _m.get("role") == "user":
+                _user_prompt = _m.get("content") if isinstance(_m.get("content"), str) else None
+                break
+
+        from core.context_registry import get_context_registry  # 延迟导入，避免循环依赖
+        _engine = get_context_registry().resolve(_engine_id)    # 获取引擎实例（带 fallback）
+
+        # 调用 assemble：引擎根据策略选出要发给 LLM 的消息列表
+        _assemble_result = await _engine.assemble(
+            session_id=session_id,    # 当前会话 ID，smart 引擎用于 FTS5 查询
+            messages=messages,        # 完整消息历史（由 SessionManager 提供）
+            prompt=_user_prompt,      # 当前用户输入，smart 引擎用于语义检索
+        )
+
         # 在函数内部维护当前轮次的 messages 副本
-        # 为什么用副本？-> 不修改 Session 传进来的原始 messages
-        current_messages = messages.copy()
+        # Upgrade28：current_messages 现在来自 engine.assemble，不再是 messages[-N:]
+        # 为什么用副本（copy）？-> 后续会 append assistant/tool 消息，不能改 assemble 的结果
+        current_messages = list(_assemble_result.messages)  # 转为新列表，保证是副本
+
+        _logger.debug(
+            f"[agent] Context Engine '{_engine_id}' 组装完成: "
+            f"{len(messages)} 条历史 → {len(current_messages)} 条上下文"
+        )
 
         # 构建 OpenAI function calling 格式的 tools 参数
         # 从注册表获取所有工具定义，由 PromptBuilder 转换为 API 格式
@@ -229,10 +378,28 @@ class Agent:
 
             # Upgrade02：直接 await 异步 LLM 调用，传入 tools 参数开启 function calling
             # LLMClient.chat() 返回 dict：{"role": "assistant", "content": "...", "tool_calls": [...]}
+            # [Upgrade22 修改] 传入 session_id，让 llm_client 能把 thinking 日志写到正确的文件
+            # [Upgrade32 修改] 传入 session.fast_mode，让 llm_client 在 fast mode 生效时跳过 thinking
             assistant_message = await self.llm_client.chat(
                 current_messages,
-                tools=tools,   # 传入工具定义，让 LLM 知道有哪些工具可以调用
+                tools=tools,          # 传入工具定义，让 LLM 知道有哪些工具可以调用
+                session_id=session_id,  # [Upgrade22 新增] 透传 session_id，用于 thinking 日志命名
+                session_fast_mode=session.fast_mode if session else None,  # [Upgrade32] 透传 session 级 fast_mode 开关
             )
+
+            # [Upgrade22 新增] 如果 LLM 启用了 thinking，把推理内容前 200 字记录到 debug 日志
+            # _last_thinking_buffer 由 llm_client 内部在流式路径设置；非流式路径 thinking 已写进日志
+            # 这里用 getattr 安全读取，避免因属性不存在而崩溃
+            _thinking_preview = getattr(self.llm_client, "_last_thinking_buffer", "")
+            if not _thinking_preview:
+                # 非流式路径 thinking 已在 llm_client.chat() 内部写日志，这里只记 content 级别的预览
+                # 为了让 agent 层也能感知，从 response 里读不到 thinking（已被消费），改用 _thinking_provider 判断
+                pass  # 非流式 thinking 日志已在 llm_client 内部处理，无需重复记录
+            if self.llm_client._should_use_thinking():
+                _logger.debug(
+                    f"[Thinking] provider={self.llm_client._thinking_provider}，"
+                    f"level={self.llm_client.thinking_level}，session={session_id}"
+                )
 
             # 清理思考标签（MiniMax-M2.7 等模型输出的 ∝...∏ 标签）
             if assistant_message.get("content"):
@@ -253,7 +420,34 @@ class Agent:
 
             if not parse_result.has_tool_calls:
                 # 没有工具调用 -> LLM 直接给出文字回复，本轮结束
-                return assistant_message.get("content", "")
+                result = assistant_message.get("content", "")
+
+                # ── Upgrade23 新增：agent 结束后检查 followup 队列 ─────────────────────
+                await self._process_followup_queue(session_id)
+
+                return result
+
+            # ── Upgrade23 新增：steer 检查点（每次工具执行前检查转向请求）────────────
+            queue = queue_manager.get_or_create(session_id)
+            steer_msg = queue.peek_steer()
+            if steer_msg:
+                # 消费 steer 消息，把新指令注入 messages
+                consumed = queue.consume_steer()
+                current_messages.append({
+                    "role": "user",
+                    "content": f"[用户新指令，请转向处理] {consumed.content}"
+                })
+                _logger.info(f"[Agent] session {session_id} 检测到 steer 请求，已转向处理")
+                break  # 跳出工具循环，重新调 LLM（携带新指令）
+
+            # ── Upgrade23 新增：interrupt 检查点（steer 之后检查中断请求）────────────
+            if session and session.interrupt_requested:
+                session.interrupt_requested = False  # 清除中断标志
+                interrupt_msg = queue.consume_steer()
+                _logger.info(f"[Agent] session {session_id} 检测到中断请求，终止当前任务")
+                if interrupt_msg:
+                    await self._handle_interrupt(session_id, interrupt_msg)
+                return "[任务已中断] 用户请求中断当前任务"
 
             # ── Upgrade18：并发执行工具调用（带 Semaphore 限流 + 日志）───────────────
 
@@ -271,6 +465,7 @@ class Agent:
                     context = self.registry.get_context()  # 获取当前 context（可能已有 channel_adapter 等）
                     context["llm_client"] = self.llm_client  # 注入 LLM 客户端，供子代理创建时使用
                     context["tool_registry"] = self.registry  # 注入工具注册表，供子代理共享工具
+                    context["session_id"] = session_id  # [Upgrade32] 注入 session_id，供 set_fast_mode 工具获取当前会话
                     self.registry.set_context(context)  # 更新 context
                     result = await self.registry.execute(tc.name, tc.args)  # 调用注册表执行工具
                     elapsed = asyncio.get_event_loop().time() - start_time  # 计算执行耗时
@@ -320,30 +515,85 @@ class Agent:
                 logging.getLogger(__name__).warning(
                     "Loop CRITICAL 触发 Compaction"
                 )
-                compacted_messages, did_compact = await compact_messages(
-                    current_messages,
-                    self.llm_client,
-                    reason="loop_critical"
+                # ── Upgrade28 新增：先询问 Context Engine 是否需要压缩 ──────────────
+                # _engine 和 _engine_id 在 assemble 阶段已初始化（本轮循环前已赋值）
+                # 调用 compact() 让引擎判断是否需要自己处理压缩，还是委托给运行时
+                _compact_result = await _engine.compact(
+                    session_id=session_id,   # 当前会话 ID
+                    force=True,              # Loop CRITICAL 触发，强制压缩
                 )
-                if did_compact:
-                    current_messages = compacted_messages
-                    # 通知外部（Session/Gateway）更新 messages
-                    await self._invoke_callback(on_compaction, compacted_messages)
+                # 判断引擎是否委托给运行时（legacy/smart 都是 delegated_to_runtime）
+                # 如果引擎自己处理了压缩（未来自定义引擎可能实现），则跳过原有逻辑
+                if _compact_result.reason == "delegated_to_runtime":
+                    # Legacy / Smart 引擎委托给 agent 原有 compaction 流程
+                    # 继续执行原来的 compact_messages() 函数
+                    compacted_messages, did_compact = await compact_messages(
+                        current_messages,
+                        self.llm_client,
+                        reason="loop_critical"
+                    )
+                    if did_compact:
+                        current_messages = compacted_messages
+                        # 通知外部（Session/Gateway）更新 messages
+                        await self._invoke_callback(on_compaction, compacted_messages)
+                        logging.getLogger(__name__).info(
+                            "对话历史已自动压缩（Loop CRITICAL 触发）"
+                        )
+                else:
+                    # 引擎自己处理了压缩（未来自定义引擎使用），记录日志
                     logging.getLogger(__name__).info(
-                        "对话历史已自动压缩（Loop CRITICAL 触发）"
+                        f"[agent] Context Engine '{_engine_id}' 自主完成压缩，"
+                        f"compacted={_compact_result.compacted}"
                     )
 
             # 本轮结束，进入下一轮（LLM 看到工具结果后继续思考）
 
         # 超出最大轮数仍未得到纯文字回复
-        return (
+        result = (
             f"[超出最大循环轮数 {MAX_LOOP_TURNS}] "
             "Agent 未能在限制内完成任务，请重新描述需求或简化请求。"
         )
 
+        # ── Upgrade23 新增：agent 结束后检查 followup 队列 ────────────────────────
+        await self._process_followup_queue(session_id)
+
+        return result
+
+    async def _process_followup_queue(self, session_id: str) -> None:
+        """
+        Upgrade23 新增：检查并处理 followup 队列中的下一条消息
+        如果队列中有待处理消息，自动调用 run_turn 处理
+        """
+        queue = queue_manager.get_or_create(session_id)
+        next_msg = queue.dequeue_next()
+        if next_msg:
+            _logger.info(f"[Agent] session {session_id} 自动处理 followup 消息: {next_msg.message_id}")
+            # 获取 session 实例
+            from core.session_manager import SessionManager
+            session_manager = SessionManager()
+            session = await session_manager.get_or_create(session_id)
+            # 追加消息到 session
+            session.add_user_message(next_msg.content)
+            await session_manager.flush_session(session)
+            # 递归调用 run 处理下一条消息
+            await self.run(
+                messages=session.get_messages(),
+                session_id=session_id
+            )
+
+    async def _handle_interrupt(self, session_id: str, interrupt_msg) -> None:
+        """
+        Upgrade23 新增：处理中断请求
+        可以在这里添加中断后的清理逻辑
+        """
+        _logger.info(f"[Agent] session {session_id} 处理中断: {interrupt_msg.content[:50]}...")
+        # 中断后的处理逻辑（如保存状态、发送通知等）
+        # 目前只是记录日志，后续可扩展
+
     async def stream_turn(
         self,
         messages: list[dict],
+        session_id: str = "default",  # [Upgrade22 新增] 透传给 llm_client，用于 thinking 日志命名
     ) -> AsyncIterator[dict]:
         """
         流式版本的 run：逐 token yield 文字内容，工具调用完成后继续 yield 后续文字。
@@ -364,6 +614,12 @@ class Agent:
             self.registry.get_definitions()   # 获取所有已注册工具的 ToolDefinition 列表
         )
 
+        # [Upgrade32 新增] 获取 session 实例，读取 fast_mode 开关供 stream_chat 使用
+        from core.session_manager import SessionManager  # 延迟导入，避免循环依赖
+        _stream_session_mgr = SessionManager()           # 获取 SessionManager 单例
+        _stream_session = _stream_session_mgr.get_session(session_id)  # 查找 session（可能为 None）
+        _session_fast_mode = _stream_session.fast_mode if _stream_session else None  # 取 fast_mode 值
+
         # 流式调用 LLM
         full_content = ""             # 缓存完整文字内容
         pending_tool_calls = []       # 收集本轮所有工具调用，流结束后一并执行
@@ -375,7 +631,11 @@ class Agent:
         in_think_block = False   # 当前是否在 <think>...</think> 块内
         tag_buffer = ""          # 缓冲区：暂存可能是标签的字符片段
 
-        async for event in self.llm_client.stream_chat(messages, tools=tools):
+        # [Upgrade22 修改] 传入 session_id，让 llm_client 能把 thinking 日志写到正确的文件
+        # [Upgrade32 修改] 传入 session_fast_mode，让 llm_client 在 fast mode 生效时跳过 thinking
+        async for event in self.llm_client.stream_chat(messages, tools=tools,
+                                                       session_id=session_id,
+                                                       session_fast_mode=_session_fast_mode):
             if event["type"] == "text_delta":
                 delta = event["delta"]
 
@@ -450,6 +710,7 @@ class Agent:
                     context = self.registry.get_context()  # 获取当前 context
                     context["llm_client"] = self.llm_client  # 注入 LLM 客户端
                     context["tool_registry"] = self.registry  # 注入工具注册表
+                    context["session_id"] = session_id  # [Upgrade32] 注入 session_id，供 set_fast_mode 工具获取当前会话
                     self.registry.set_context(context)  # 更新 context
                     result = await self.registry.execute(tc.name, tc.args)  # 调用注册表执行工具
                     elapsed = asyncio.get_event_loop().time() - start_time  # 计算执行耗时
@@ -486,7 +747,8 @@ class Agent:
                 yield {"type": "tool_end", "tool_name": tc.name, "result": str(result)}
 
             # 工具执行完后，继续流式调用 LLM 获取最终回复（递归调用）
-            async for event in self.stream_turn(messages):
+            # [Upgrade22 修改] 传入 session_id，保证递归调用的 thinking 日志文件名一致
+            async for event in self.stream_turn(messages, session_id=session_id):
                 yield event
             return   # 递归调用完后直接返回，不再 yield done
 

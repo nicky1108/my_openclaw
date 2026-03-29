@@ -458,3 +458,12 @@ class DingTalkAdapter(ChannelAdapter):
         except Exception as e:
             # 网络异常等问题：只记录警告，不向上抛出，保证主流程不受影响
             logger.warning(f"[钉钉] ack 表态失败（不影响回复）: {e}")
+
+    # -- Upgrade 37 新增：Typing 状态指示 ------------------------------------------
+
+    async def send_typing(self, chat_id: str):
+        """
+        钉钉无原生 Typing API，此处为空实现（no-op）。
+        未来可以改为发一条"[思考中...]"消息后替换。
+        """
+        pass  # 钉钉不支持 Typing 状态，静默跳过

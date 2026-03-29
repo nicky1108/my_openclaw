@@ -9,6 +9,7 @@ Upgrade 03 修改：
 """
 
 import uuid                   # 标准库：生成全局唯一 ID
+from datetime import datetime  # Upgrade25：生成 created_at/ended_at 时间戳
 from typing import Optional   # 类型注解：Optional 表示返回值可能是 None
 
 from core.session import Session                    # Session 类
@@ -18,6 +19,7 @@ from core.session_store import (                    # Upgrade03 新增：存储�
     session_load_all,
     session_delete,
 )
+from core.hooks import hook_registry, HookEvent, HookContext  # Upgrade25：Hooks 事件体系
 
 # 注入 System Prompt 的最近记忆条数（与 Step10 保持一致）
 MEMORY_INJECT_LIMIT = 10
@@ -136,6 +138,7 @@ class SessionManager:
         创建一个新会话，并立即写盘（持久化新 Session）。
 
         Upgrade03 改动：改为 async（内部调用了 async 的 flush_session）
+        Upgrade25 新增：触发 SESSION_CREATED 事件
 
         参数：
             session_id: 可选，指定 session_id；不传则自动生成 UUID 前 8 位
@@ -155,6 +158,17 @@ class SessionManager:
         await self.flush_session(session)
 
         print(f"[SessionManager] 新建会话: {session_id}")
+
+        # ── Upgrade25：触发 SESSION_CREATED 事件 ───────────────────────────────────
+        created_ctx = HookContext(
+            event=HookEvent.SESSION_CREATED,
+            session_id=session_id,
+            session_metadata={
+                "created_at": datetime.now().isoformat(),  # 创建时间戳
+            },
+        )
+        await hook_registry.emit(HookEvent.SESSION_CREATED, created_ctx)
+
         return session
 
     def get_session(self, session_id: str) -> Optional[Session]:
@@ -183,6 +197,7 @@ class SessionManager:
         """
         清理所有超时会话（内存 + 磁盘同时清理）。
         Upgrade03 改动：改为 async，删磁盘文件时调用 async 的 session_delete
+        Upgrade25 新增：触发 SESSION_ENDED 事件
 
         返回：本次清理的会话数量
         """
@@ -193,6 +208,17 @@ class SessionManager:
         ]
 
         for sid in expired_ids:
+            # ── Upgrade25：触发 SESSION_ENDED 事件 ───────────────────────────────
+            ended_ctx = HookContext(
+                event=HookEvent.SESSION_ENDED,
+                session_id=sid,
+                session_metadata={
+                    "ended_at": datetime.now().isoformat(),  # 结束时间戳
+                    "reason": "expired",  # 结束原因：超时
+                },
+            )
+            await hook_registry.emit(HookEvent.SESSION_ENDED, ended_ctx)
+
             del self._sessions[sid]     # 从内存字典中删除
             await session_delete(sid)   # 从磁盘删除对应 JSON 文件
             print(f"[SessionManager] 清理超时会话: {sid}")
@@ -201,6 +227,38 @@ class SessionManager:
             print(f"[SessionManager] 共清理 {len(expired_ids)} 个，剩余 {len(self._sessions)} 个")
 
         return len(expired_ids)  # 返回清理数量，方便调用方记录日志
+
+    async def end_session(self, session_id: str) -> bool:
+        """
+        Upgrade25 新增：主动结束指定会话。
+        触发 SESSION_ENDED 事件，从内存和磁盘移除会话。
+
+        参数：
+            session_id: 要结束的会话 ID
+
+        返回：
+            True 表示会话存在并已结束；False 表示会话不存在
+        """
+        session = self._sessions.pop(session_id, None)  # 从内存中移除
+        if session is None:
+            return False  # 会话不存在
+
+        # ── 触发 SESSION_ENDED 事件 ───────────────────────────────────────────
+        ended_ctx = HookContext(
+            event=HookEvent.SESSION_ENDED,
+            session_id=session_id,
+            session_metadata={
+                "ended_at": datetime.now().isoformat(),  # 结束时间戳
+                "reason": "manual",  # 结束原因：手动结束
+            },
+        )
+        await hook_registry.emit(HookEvent.SESSION_ENDED, ended_ctx)
+
+        # 从磁盘删除
+        await session_delete(session_id)
+        print(f"[SessionManager] 结束会话: {session_id}")
+
+        return True
 
     def session_count(self) -> int:
         """返回当前活跃会话总数（与 Step10 完全一致）"""

@@ -83,6 +83,13 @@
     "encoding": "cl100k_base"
   },
   "context_engine": "legacy",
+  "fast_mode": false,
+  "agents": {
+    "defaults": {
+      "models": {
+      }
+    }
+  },
   "context_engine_options": {
     "legacy": {
       "max_messages": 50
@@ -106,6 +113,11 @@
     "ack_reaction": "👀",
     "response_prefix": "auto"
   },
+  "diagnostics": {
+    "trace_enabled": false,
+    "trace_file": "data/logs/trace.jsonl",
+    "trace_include_roles": true
+  },
   "channels": {
     "dingtalk": {
       "ack_reaction": "👀",
@@ -113,5 +125,24 @@
       "accounts": {
       }
     }
-  }
+  },
+  "heartbeat": {
+    "enabled": true,
+    "interval_seconds": 60
+  },
+  "dedup": {
+    "ttl_seconds": 1200
+  },
+  "debounce": {
+    "window_ms": 300
+  },
+  "no_reply_token": "NO_REPLY",
+  "typing": {
+    "enabled": true,
+    "keepalive_seconds": 4
+  },
+  "topic": {
+    "enabled": true
+  },
+  "skills_dirs": ["skills", "~/.my_openclaw/skills"]
 }

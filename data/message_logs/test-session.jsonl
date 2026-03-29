@@ -1,0 +1,2 @@
+{"event": "message:received", "timestamp": "2026-03-29T01:07:29.277507", "session_id": "test-session", "content": "测试消息", "channel": null, "user": null}
+{"event": "message:received", "timestamp": "2026-03-29T01:07:29.277710", "session_id": "test-session", "content": "这是一条测试敏感词的消息", "channel": null, "user": null}

@@ -30,6 +30,8 @@ from core.queue_manager import queue_manager, QueueManager  # Upgrade23：消息
 from core.message_queue import QueueStrategy, QueuedMessage  # Upgrade23：队列策略和消息类型
 from core.hooks import hook_registry, HookEvent, HookContext  # Upgrade25：Hooks 事件体系
 from core.identity import resolve_response_prefix             # Upgrade30：回复前缀解析（身份系统）
+from core.dedup import MessageDedup                           # Upgrade34：入站消息去重器
+from core.debounce import DebounceManager                      # Upgrade35：入站消息防抖器
 from agent import Agent                          # Agent 核心执行循环（Step 06）
 
 # -- 渠道相关 import（Step 15 新增，Upgrade 08 更新）--------------------------
@@ -149,6 +151,38 @@ class Gateway:
 
         # ── Upgrade23 新增：消息防抖器（collect 模式用）───────────────────────────
         self._collect_debouncer = CollectDebouncer(window_ms=2000)  # 2秒防抖窗口
+
+        # Upgrade34 新增：入站消息去重器
+        # 从配置读取去重 TTL，默认 20 分钟
+        dedup_ttl = self._config.get("dedup", {}).get("ttl_seconds", 1200)
+        # 初始化去重器（单实例，跨渠道共享）
+        self.dedup = MessageDedup(ttl_seconds=dedup_ttl)
+
+        # Upgrade35 新增：入站消息防抖器
+        # 从配置读取防抖窗口，默认 300ms
+        debounce_ms = self._config.get("debounce", {}).get("window_ms", 300)
+        # 初始化防抖管理器（单实例，跨渠道共享）
+        self.debounce = DebounceManager(window_ms=debounce_ms)
+        # 注入处理回调（防抖结束后分发消息给 Agent）
+        self.debounce.set_handler(self._dispatch_debounced_message)
+
+        # Upgrade36 新增：静默 Token 配置
+        # 从配置读取静默标记，默认 "NO_REPLY"，可自定义（如 "SILENT"）
+        # 当 LLM 输出此标记时，Gateway 不向渠道发送任何消息
+        self.no_reply_token = self._config.get("no_reply_token", "NO_REPLY")
+
+        # Upgrade37 新增：Typing 状态管理器
+        # 从配置读取 typing 设置
+        typing_config = self._config.get("typing", {})
+        typing_enabled = typing_config.get("enabled", True)
+        keepalive_s = typing_config.get("keepalive_seconds", 4)
+
+        # 初始化 Typing 管理器
+        from core.typing_indicator import TypingManager
+        self.typing_manager = TypingManager(
+            enabled=typing_enabled,
+            keepalive_s=keepalive_s,
+        )
 
     # ─── Upgrade07 新增：全局广播 event 帧（用于 Skill 热加载通知等场景）─────
 
@@ -866,6 +900,246 @@ class Gateway:
         self._channel_adapters[channel_id] = adapter  # 存入独立渠道字典
         logger.info(f"[Gateway] 注册渠道（新模式）：{channel_id}")
 
+    # -- Upgrade36 新增：NO_REPLY 静默过滤 ------------------------------------------------
+
+    async def send_response(
+        self,
+        adapter: ChannelAdapter,
+        out_msg: OutgoingMessage,
+    ) -> bool:
+        """
+        Upgrade36 新增：向渠道发送回复消息的统一出口。
+        在发送前检查 NO_REPLY 标记，避免把静默指令发给用户。
+
+        参数：
+            adapter: 渠道适配器实例，用于实际发送消息
+            out_msg: 出站消息对象，包含 text、user_id 等字段
+
+        返回：
+            bool: True 表示消息已发送，False 表示静默（未发送）
+        """
+        # 去除首尾空白后检查是否为静默标记
+        text = out_msg.text or ""
+        stripped = text.strip()
+
+        # 检查是否为 NO_REPLY 标记（LLM 明确表示不需要回复）
+        if stripped == self.no_reply_token:
+            # LLM 输出了静默标记，不调用渠道 send API，静默处理
+            logger.debug(f"[Gateway] NO_REPLY 静默，peer_id={out_msg.user_id}，不发送")
+            return False  # 返回 False 表示未发送
+
+        # 也检查 HEARTBEAT_OK（Upgrade 33 引入的心跳完成标记）
+        # 心跳任务完成后同样静默处理，不打扰用户
+        if stripped == "HEARTBEAT_OK":
+            logger.debug(f"[Gateway] HEARTBEAT_OK 静默，不发送")
+            return False  # 返回 False 表示未发送
+
+        # 正常消息，调用渠道 send API 发送
+        await adapter.send(out_msg)
+        return True  # 返回 True 表示已发送
+
+    # -- Upgrade40 新增：主动发消息方法 --------------------------------------------
+
+    async def send_to_peer(
+        self,
+        provider: str,
+        peer_id: str,
+        text: str,
+        reply_to_id: str = "",
+    ) -> str:
+        """
+        Upgrade40 新增：主动向指定渠道的指定 peer 发送消息。
+        供 message 工具调用，与 handle_incoming 处理消息不同，
+        这是 Agent 主动发起的通信。
+
+        参数：
+            provider: 渠道标识符（如 "telegram"、"dingtalk"）
+            peer_id: 接收方 ID（用户 ID 或群组 ID）
+            text: 消息文本内容
+            reply_to_id: 引用回复的消息 ID（可选）
+
+        返回：
+            操作结果字符串（成功或错误信息）
+        """
+        # 根据 provider 找到对应的渠道适配器
+        adapter = self._channel_adapters.get(provider)
+        if not adapter:
+            # 找不到渠道时返回错误，不抛出异常（工具返回值）
+            return f"错误：未找到渠道 provider={provider}"
+
+        # 构造出站消息对象
+        out_msg = OutgoingMessage(
+            channel_id=provider,
+            user_id=peer_id,
+            text=text,
+            message_type="text",
+            reply_to_id=reply_to_id,  # 引用回复时使用
+        )
+
+        # 调用 send_response 走 NO_REPLY 过滤等统一出口
+        sent = await self.send_response(adapter, out_msg)
+        if sent:
+            return f"已向 {provider}/{peer_id} 发送消息"
+        else:
+            return f"消息未发送（可能是 NO_REPLY 标记）"
+
+    async def send_reaction(
+        self,
+        provider: str,
+        peer_id: str,
+        message_id: str,
+        emoji: str,
+    ) -> str:
+        """
+        Upgrade40 新增：对指定消息添加 emoji 反应。
+        Telegram 支持，其他渠道返回不支持提示。
+
+        参数：
+            provider: 渠道标识符
+            peer_id: 消息所在会话 ID
+            message_id: 被反应的消息 ID
+            emoji: emoji 表情
+
+        返回：
+            操作结果字符串
+        """
+        # 根据 provider 找到对应的渠道适配器
+        adapter = self._channel_adapters.get(provider)
+        if not adapter:
+            return f"错误：未找到渠道 provider={provider}"
+
+        # 检查渠道是否支持 reaction 功能
+        if hasattr(adapter, "send_reaction"):
+            # 渠道支持 reaction，调用适配器方法
+            try:
+                await adapter.send_reaction(
+                    chat_id=peer_id,
+                    message_id=message_id,
+                    emoji=emoji,
+                )
+                return f"已添加 reaction {emoji} 到消息 {message_id}"
+            except Exception as e:
+                # 调用失败时返回错误信息，不抛异常
+                return f"添加 reaction 失败：{e}"
+        else:
+            # 渠道不支持 reaction（如钉钉），返回提示
+            return f"渠道 {provider} 不支持消息 reaction"
+
+    # -- Upgrade35 新增：防抖消息分发 ----------------------------------------------
+
+    async def _dispatch_debounced_message(self, message: dict) -> None:
+        """
+        Upgrade35 新增：防抖结束后，分发合并后的消息给 Agent。
+        这是 DebounceManager 的回调函数，窗口期结束后被调用。
+        Upgrade38 新增：首轮对话完成后，异步生成话题标题。
+        """
+        # 从消息中提取必要字段
+        channel_id = message.get("channel_id", "")
+        user_id = message.get("user_id", "")
+        text = message.get("text", "")
+        # 渠道会话 key：channel_id + user_id
+        session_key = f"{channel_id}:{user_id}"
+
+        # 获取该渠道的专属 System Prompt（空字符串表示不追加）
+        channel_prompt = _CHANNEL_PROMPTS.get(channel_id, "")
+
+        # 找到对应的 Adapter（用于发送回复）
+        adapter = self._channel_adapters.get(channel_id)
+        if not adapter:
+            logger.warning(f"[Gateway] 防抖后找不到 channel_id={channel_id} 的 Adapter，消息丢弃")
+            return  # 没有注册的 Adapter，丢弃消息
+
+        # Upgrade38：检测是否是首轮对话（用于触发话题标题生成）
+        # 获取 session，判断当前消息数量（只有 system 消息时为首轮）
+        session = await self.session_manager.get_or_create(session_key)
+        # 首轮定义：只有 system 消息（messages[0]）或 session.topic 尚未设置
+        is_first_turn = (
+            session.topic is None and  # 话题尚未生成
+            len([m for m in session.messages if m.get("role") != "system"]) == 0  # 无非 system 消息
+        )
+
+        try:
+            # Upgrade37：开始 Typing 指示（在处理前启动）
+            # 检查渠道是否有 send_typing 方法
+            if hasattr(adapter, "send_typing"):
+                await self.typing_manager.start(
+                    peer_id=user_id,
+                    send_typing_fn=lambda: adapter.send_typing(user_id),
+                )
+
+            # 调用 Agent 处理（注入渠道 prompt）
+            reply = await self._agent_runner(
+                session_key=session_key,
+                user_message=text,
+                extra_system_prompt=channel_prompt,
+                channel_id=channel_id,
+                channel_adapter=adapter,
+            )
+            # 自动检测回复内容是否含 Markdown 语法，选择对应消息类型
+            detected_type = _detect_message_type(reply)  # "text" 或 "markdown"
+            out_msg = OutgoingMessage(
+                channel_id=channel_id,
+                user_id=user_id,
+                text=reply,
+                message_type=detected_type,
+            )
+            # Upgrade36：使用 send_response 统一出口，自动过滤 NO_REPLY
+            await self.send_response(adapter, out_msg)
+
+            # Upgrade38：首轮对话完成后，异步生成话题标题（不阻塞主流程）
+            # 条件：首轮对话 + topic 功能启用 + 回复不是 NO_REPLY
+            topic_enabled = self._config.get("topic", {}).get("enabled", True)
+            if is_first_turn and topic_enabled and reply.strip() != self.no_reply_token:
+                # 异步触发话题生成，不等待结果（话题生成比较慢，不能阻塞回复）
+                asyncio.create_task(
+                    self._update_session_topic(
+                        session_key=session_key,
+                        user_message=text,
+                        assistant_reply=reply,
+                    )
+                )
+        except Exception as e:
+            logger.error(f"[Gateway] 防抖后处理消息失败：{e}", exc_info=True)
+            # 发送友好的错误提示
+            error_msg = OutgoingMessage(
+                channel_id=channel_id,
+                user_id=user_id,
+                text="抱歉，处理您的请求时出现了问题，请稍后再试。",
+            )
+            # 错误提示不走 send_response 的 NO_REPLY 过滤，直接发送
+            await adapter.send(error_msg)  # 发送错误提示到渠道
+        finally:
+            # Upgrade37：无论成功还是失败，处理完成后停止 Typing
+            await self.typing_manager.stop(peer_id=user_id)
+
+    async def _update_session_topic(
+        self,
+        session_key: str,
+        user_message: str,
+        assistant_reply: str,
+    ) -> None:
+        """
+        Upgrade38 新增：异步生成话题标题并更新到 session。
+        在首轮对话完成后由 _dispatch_debounced_message 调用。
+        """
+        from core.topic import generate_topic  # 延迟导入，避免循环依赖
+
+        # 调用话题生成器，使用 Agent 的 LLM 客户端
+        topic = await generate_topic(
+            llm_client=self._agent.llm_client,
+            user_message=user_message,
+            assistant_reply=assistant_reply,
+        )
+
+        if topic:
+            # 把生成的话题标题写入 session
+            session = await self.session_manager.get_or_create(session_key)
+            if session:
+                session.topic = topic  # 设置话题标题
+                # 持久化（让 Web UI 和重启后都能看到标题）
+                await self.session_manager.flush_session(session)
+                logger.info(f"[Topic] session_id={session_key} 话题：{topic}")
+
     async def _agent_runner(
         self,
         session_key: str,
@@ -884,11 +1158,13 @@ class Gateway:
         session = await self.session_manager.get_or_create(session_key)  # 获取或创建 Session
 
         # Upgrade16：设置 tool_registry 的 context（供 send_card 等工具使用）
-        # context 包含：channel_adapter、channel_id、session_key
+        # context 包含：channel_adapter、channel_id、session_key、session_manager
+        # Upgrade39：新增 session_manager 注入，供 session_status/sessions_list/sessions_history 工具使用
         self._agent.registry.set_context({
             "channel_adapter": channel_adapter,  # 当前渠道的 Adapter 实例
             "channel_id": channel_id,            # 当前渠道标识符
             "session_key": session_key,          # 当前会话 key
+            "session_manager": self.session_manager,  # [Upgrade39] 会话管理器，供 session 工具使用
         })
 
         # 如果有渠道专属 System Prompt，追加到 Session 的 system 消息中
@@ -946,6 +1222,7 @@ class Gateway:
     async def handle_channel_message(self, message: IncomingMessage) -> None:
         """
         处理来自渠道的入站消息（独立路由路径）。
+        Upgrade35：新增去重 + 防抖流程。
         与 WebSocket 消息走完全独立的路径：
           - 会话隔离：用 f"{channel_id}:{user_id}" 作为 session_key，与浏览器会话分开
           - 渠道专属 System Prompt：在 Agent 运行前注入渠道上下文
@@ -960,43 +1237,28 @@ class Gateway:
         # 渠道会话 key：channel_id + user_id，保证钉钉 A 用户和浏览器 A 用户是不同会话
         session_key = f"{channel_id}:{message.user_id}"
 
-        # 获取该渠道的专属 System Prompt（空字符串表示不追加）
-        channel_prompt = _CHANNEL_PROMPTS.get(channel_id, "")
+        # ── Upgrade34：入站消息去重检查 ─────────────────────────────────────────────
+        # 提取去重所需的 4 个字段（使用 message 的属性）
+        provider = channel_id                       # 渠道名作为 provider
+        account_id = getattr(message, "bot_id", "") or ""  # Bot 账号 ID（可能为空）
+        peer_id = message.user_id                   # 用户 ID 作为 peer_id
+        message_id = getattr(message, "message_id", "") or ""  # 消息唯一 ID
 
-        # 找到对应的 Adapter（用于发送回复）
-        adapter = self._channel_adapters.get(channel_id)
-        if not adapter:
-            logger.warning(f"[Gateway] 找不到 channel_id={channel_id} 的 Adapter，消息丢弃")
-            return                                 # 没有注册的 Adapter，丢弃消息
+        # 去重检查：重复消息直接丢弃，不触发 LLM
+        if self.dedup.is_duplicate(provider, account_id, peer_id, message_id):
+            return  # 静默丢弃，不继续处理
 
-        try:
-            # 调用 Agent 处理（注入渠道 prompt）
-            # Upgrade16：传入 channel_id 和 adapter，用于设置 tool_registry 的 context
-            reply = await self._agent_runner(
-                session_key=session_key,
-                user_message=message.text,
-                extra_system_prompt=channel_prompt,
-                channel_id=channel_id,           # 传入渠道 ID
-                channel_adapter=adapter,          # 传入渠道 Adapter
-            )
-            # 自动检测回复内容是否含 Markdown 语法，选择对应消息类型
-            detected_type = _detect_message_type(reply)  # "text" 或 "markdown"，由内容自动判断
-            out_msg = OutgoingMessage(
-                channel_id=channel_id,
-                user_id=message.user_id,
-                text=reply,
-                message_type=detected_type,   # Upgrade16：自动检测，不再固定为 "text"
-            )
-            await adapter.send(out_msg)            # 通过 Adapter 发送到渠道
-        except Exception as e:
-            logger.error(f"[Gateway] 处理渠道消息失败：{e}", exc_info=True)
-            # 发送友好的错误提示，不让用户看到空白回复
-            error_msg = OutgoingMessage(
-                channel_id=channel_id,
-                user_id=message.user_id,
-                text="抱歉，处理您的请求时出现了问题，请稍后再试。",
-            )
-            await adapter.send(error_msg)          # 发送错误提示到渠道
+        # ── Upgrade35：入站消息防抖缓冲 ─────────────────────────────────────────────
+        # 构造防抖消息字典（包含渠道消息所需的所有字段）
+        debounce_msg = {
+            "channel_id": channel_id,
+            "user_id": message.user_id,
+            "text": message.text,
+            "peer_id": peer_id,  # 用于防抖分组
+            "message_id": message_id,
+        }
+        # 推入防抖缓冲区，window_ms 内无新消息时才真正触发
+        await self.debounce.push(debounce_msg)
 
     # -- 渠道管理方法（Step 15 旧模式，保留兼容）----------------------------------
 
@@ -1083,8 +1345,20 @@ class Gateway:
         """
         Upgrade23 新增：统一消息入口，处理消息队列逻辑。
         Upgrade25 新增：触发 MESSAGE_RECEIVED、COMMAND_SLASH、MESSAGE_PREPROCESSED 事件。
+        Upgrade34 新增：入站消息去重检查。
         根据 agent 运行状态决定直接处理或入队。
         """
+        # ── Upgrade34：入站消息去重检查 ─────────────────────────────────────────────
+        # 提取去重所需的 4 个字段
+        provider    = (metadata or {}).get("channel_id", "unknown")  # 渠道名
+        account_id  = (metadata or {}).get("bot_id", "")             # Bot 账号 ID
+        peer_id     = (metadata or {}).get("user_id", "")            # 对话对象 ID
+        message_id  = (metadata or {}).get("message_id", "")         # 消息唯一 ID
+        
+        # 去重检查：重复消息直接丢弃，不触发 LLM
+        if self.dedup.is_duplicate(provider, account_id, peer_id, message_id):
+            return  # 静默丢弃，不记录到任何 session
+
         # ── Upgrade25：触发 MESSAGE_RECEIVED（最早触发点）──────────────────────────
         # 构建 HookContext，填入消息相关信息
         msg_ctx = HookContext(

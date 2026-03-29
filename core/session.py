@@ -46,6 +46,20 @@ class Session:
         # 会话元数据：存任意附加信息（如用户名、渠道类型、语言偏好等）
         self.metadata: dict = {}
 
+        # Upgrade 23：Agent 运行状态字段
+        self.agent_running: bool = False       # agent 当前是否在运行
+        self.interrupt_requested: bool = False  # 是否有中断请求
+
+        # Upgrade 27：/btw 旁路问答字段
+        self.in_flight_prompt: Optional[str] = None  # 当前正在执行的主任务说明，/btw 旁路问答时使用
+
+        # Upgrade 32：Fast Mode 快速响应开关
+        self.fast_mode: Optional[bool] = None  # session 级 fast_mode 开关（None 表示未设置，遵循 config 配置）
+
+        # Upgrade 38：会话话题标题
+        # 首轮对话后自动生成，用于 Web UI 历史记录展示
+        self.topic: Optional[str] = None
+
     # ── 消息追加方法 ────────────────────────────────────────────────────────
 
     def add_user_message(self, content: str) -> None:
@@ -121,6 +135,8 @@ class Session:
             "last_active_at": self.last_active_at,
             "metadata":       self.metadata,
             "messages":       self.messages,   # 完整消息历史，to_dict() 里没有这个字段
+            "fast_mode":      self.fast_mode,  # [Upgrade32] session 级 fast_mode 开关，None 表示未设置
+            "topic":          self.topic,      # [Upgrade38] 会话话题标题，首轮对话后自动生成
         }
 
     @classmethod
@@ -152,6 +168,8 @@ class Session:
         instance.last_active_at = data["last_active_at"]
         instance.metadata       = data.get("metadata", {})  # 兼容旧版没有 metadata 字段的文件
         instance.messages       = data["messages"]           # 恢复完整消息历史
+        instance.fast_mode      = data.get("fast_mode")      # [Upgrade32] 恢复 fast_mode 开关（旧文件无此字段时为 None）
+        instance.topic          = data.get("topic")          # [Upgrade38] 恢复话题标题（旧文件无此字段时为 None）
 
         return instance
 
@@ -166,4 +184,14 @@ class Session:
             "last_active_at": self.last_active_at,
             "message_count":  self.get_message_count(),
             "metadata":       self.metadata,
+            "topic":          self.topic,  # [Upgrade38] 话题标题，供 Web UI 历史记录展示
         }
+
+    # ── Upgrade 23 新增：运行状态管理 ───────────────────────────────────────
+
+    def request_interrupt(self) -> None:
+        """
+        请求中断 agent 当前运行
+        设置 interrupt_requested 标志位，agent 会在下一检查点响应
+        """
+        self.interrupt_requested = True  # 设置中断标志位
