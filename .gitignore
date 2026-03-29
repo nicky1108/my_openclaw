@@ -62,3 +62,4 @@ web/dist/*.map
 .vscode/
 *.swp
 *.swo
+IDENTITY.md

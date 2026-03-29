@@ -16,8 +16,9 @@ import SetupWizard from "./views/SetupWizard";              // 安装向导（Up
 
 // 导航菜单项定义（id / label / emoji 图标）
 const NAV_ITEMS = [
+  { id: "chat", label: "对话", emoji: "\u{1F4AC}" },         // 对话气泡图标（默认入口）
   { id: "overview", label: "概览", emoji: "\u{1F3E0}" },      // 房子图标
-  { id: "sessions", label: "会话", emoji: "\u{1F4AC}" },      // 对话气泡图标
+  { id: "sessions", label: "历史", emoji: "\u{1F4D1}" },      // 笔记本图标
   { id: "skills", label: "Skills", emoji: "\u{1F50C}" },      // 插头图标
   { id: "crons", label: "定时任务", emoji: "\u{23F0}" },      // 闹钟图标
   { id: "usage", label: "用量统计", emoji: "\u{1F4CA}" },     // 图表图标
@@ -28,10 +29,10 @@ const NAV_ITEMS = [
 
 // 应用主组件
 export default function App() {
-  // 当前激活的视图 id（默认概览）
-  const [activeView, setActiveView] = useState("overview");
-  // 当前选中的 Session ID（Chat 视图使用）
-  const [selectedSession, setSelectedSession] = useState<string | null>(null);
+  // 当前激活的视图 id（默认聊天界面）
+  const [activeView, setActiveView] = useState("chat");
+  // 当前选中的 Session ID（Chat 视图使用，默认创建一个）
+  const [selectedSession, setSelectedSession] = useState<string | null>(crypto.randomUUID());
   // Upgrade45B：初始配置是否完成（null=检查中，false=需要向导，true=正常使用）
   const [setupComplete, setSetupComplete] = useState<boolean | null>(null);
 
@@ -64,23 +65,26 @@ export default function App() {
 
   // 根据 activeView 和 selectedSession 渲染对应视图
   function renderView() {
-    // 如果有选中的 Session，显示 Chat 视图
-    if (selectedSession) {
+    // 默认显示 Chat 视图（直接进入对话界面）
+    if (activeView === "chat" && selectedSession) {
       return (
         <ChatView
           sessionId={selectedSession}
-          onBack={() => setSelectedSession(null)}            // 返回 Sessions 列表
+          onBack={() => setActiveView("overview")}           // 返回概览页面
         />
       );
     }
-    // 否则根据 activeView 显示对应视图
+    // 其他视图
     switch (activeView) {
       case "overview":
         return <OverviewDashboard />;
       case "sessions":
         return (
           <SessionsList
-            onSelectSession={setSelectedSession}             // 点击会话 → 设置 selectedSession
+            onSelectSession={(id) => {
+              setSelectedSession(id);                        // 设置选中的会话
+              setActiveView("chat");                         // 切换到聊天视图
+            }}
             onNewSession={handleNewSession}                   // 新建对话按钮
           />
         );
@@ -96,7 +100,15 @@ export default function App() {
       case "settings_channels":
         return <ChannelSettings />;
       default:
-        return <OverviewDashboard />;
+        // 默认返回聊天视图
+        return selectedSession ? (
+          <ChatView
+            sessionId={selectedSession}
+            onBack={() => setActiveView("overview")}
+          />
+        ) : (
+          <OverviewDashboard />
+        );
     }
   }
 
@@ -118,6 +130,8 @@ export default function App() {
         {NAV_ITEMS.map((item) => {
           // 在"用量统计"和"LLM 模型"之间添加分割线
           const showDivider = item.id === "settings_llm";
+          // 判断是否当前选中（聊天视图特殊处理）
+          const isActive = activeView === item.id;
           
           return (
             <div key={item.id}>
@@ -125,14 +139,15 @@ export default function App() {
               <button
                 style={{
                   ...styles.navItem,                          // 基础样式
-                  // 当前选中项高亮（且不在 Chat 视图中）
-                  ...(activeView === item.id && !selectedSession
-                    ? styles.navItemActive
-                    : {}),
+                  // 当前选中项高亮
+                  ...(isActive ? styles.navItemActive : {}),
                 }}
                 onClick={() => {
                   setActiveView(item.id);                     // 切换到目标视图
-                  setSelectedSession(null);                   // 清除 Session 选中状态
+                  // 点击"对话"时如果没有选中会话，创建一个新会话
+                  if (item.id === "chat" && !selectedSession) {
+                    setSelectedSession(crypto.randomUUID());
+                  }
                 }}
               >
                 <span style={styles.navEmoji}>{item.emoji}</span>
