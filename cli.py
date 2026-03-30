@@ -4,6 +4,7 @@ cli.py — my_openclaw CLI 命令体系
 用法：
   python cli.py                          # 默认启动 Gateway（Web 服务）
   python cli.py --version                # 显示版本号
+  python cli.py --profile backup         # 使用 backup profile 启动
   python cli.py gateway start            # 启动 Gateway（前台运行）
   python cli.py gateway stop             # 停止 Gateway（守护进程模式）
   python cli.py gateway restart          # 重启 Gateway（守护进程模式）
@@ -13,8 +14,18 @@ cli.py — my_openclaw CLI 命令体系
   python cli.py skills list              # 已安装 Skill 列表
   python cli.py memory search <query>    # 记忆检索
   python cli.py dashboard                # 打开 Web UI
+  python cli.py daemon install           # 安装守护进程（开机自启）
+  python cli.py daemon uninstall         # 卸载守护进程
+  python cli.py daemon status            # 查看守护进程状态
+  python cli.py daemon logs              # 查看日志
+  python cli.py profile list             # 列出所有 profiles
+  python cli.py profile show [name]      # 显示 profile 详情
+  python cli.py hooks gmail setup        # 完成 Gmail OAuth 2.0 授权（Step 70）
 
 Upgrade 44：完善 CLI 命令体系
+Step 63：新增 daemon 守护进程管理
+Step 64：新增 --profile 参数和 profile 子命令
+Step 70：新增 hooks gmail setup 子命令（Gmail OAuth 授权）
 """
 
 import sys                                    # 系统模块，用于命令行参数
@@ -50,20 +61,23 @@ def load_config(config_path: str = "config.json") -> dict:
 
 # ── Gateway 命令 ───────────────────────────────────────────────────────
 
-async def cmd_gateway_start(config: dict):
+def cmd_gateway_start(config: dict):
     """
     启动 Gateway（前台运行）。
     
     直接调用 server.py 的启动逻辑，占用当前终端。
+    
+    注意：这是同步函数，因为 uvicorn.run() 是同步的，
+    它内部会创建自己的事件循环。
     """
     print("🚀 启动 my_openclaw Gateway...")   # 打印启动提示
     
     # 导入 server.py 的主模块并启动
-    # 使用 exec 运行 server.py，这样可以复用其 lifespan 逻辑
     import uvicorn                            # ASGI 服务器
     port = config.get("gateway", {}).get("port", 8765)  # 从配置读取端口
     
     # 启动 uvicorn 服务器，监听指定端口
+    # uvicorn.run() 是同步函数，内部会创建事件循环
     uvicorn.run(
         "server:app",                         # 应用入口（server.py 中的 app）
         host="0.0.0.0",                       # 监听所有网卡
@@ -72,7 +86,7 @@ async def cmd_gateway_start(config: dict):
     )
 
 
-async def cmd_gateway_status(config: dict):
+def cmd_gateway_status(config: dict):
     """
     查询 Gateway 运行状态。
     
@@ -136,7 +150,7 @@ def cmd_gateway_restart(config: dict):
     print("⏳ 等待进程退出...")
     import time
     time.sleep(2)                             # 等待进程退出
-    asyncio.run(cmd_gateway_start(config))    # 重新启动
+    cmd_gateway_start(config)                 # 重新启动（同步调用）
 
 
 # ── Skills 命令 ─────────────────────────────────────────────────────────
@@ -244,6 +258,86 @@ def cmd_doctor(config_path: str):
     run_doctor(config_path)                   # 执行检查并打印报告
 
 
+# ── Daemon 命令（Step 63 新增）────────────────────────────────────────────
+
+def cmd_daemon_install():
+    """安装守护进程（开机自启 + 自动重启）。"""
+    from daemon.daemon_manager import install  # 导入安装函数
+    install()                                   # 执行安装
+
+
+def cmd_daemon_uninstall():
+    """卸载守护进程。"""
+    from daemon.daemon_manager import uninstall  # 导入卸载函数
+    uninstall()                                   # 执行卸载
+
+
+def cmd_daemon_status():
+    """查看守护进程运行状态。"""
+    from daemon.daemon_manager import status as daemon_status  # 导入状态函数
+    s = daemon_status()                          # 获取状态
+    print(f"平台: {s['platform']}")
+    print(f"状态: {'🟢 运行中' if s['running'] else '🔴 未运行'}")
+    if 'plist' in s:
+        print(f"配置: {s['plist']}")
+
+
+def cmd_daemon_logs(lines: int = 50):
+    """查看守护进程日志。"""
+    from daemon.daemon_manager import show_logs  # 导入日志函数
+    show_logs(lines)                              # 打印日志
+
+
+# ── Profile 命令（Step 64 新增）────────────────────────────────────────────
+
+def cmd_profile_list(config: dict):
+    """列出所有可用的 auth profiles。"""
+    from agents.auth_profiles import list_profiles  # 导入 profile 列表函数
+
+    profiles = list_profiles(config)             # 获取所有 profile 名称
+    active = config.get("llm", {}).get("active_profile", "default")  # 获取当前激活的 profile
+
+    print(f"📋 可用 profiles：")
+    for name in profiles:
+        marker = " ✓ (active)" if name == active else ""
+        print(f"  - {name}{marker}")
+
+
+def cmd_profile_show(config: dict, profile_name: str = None):
+    """显示指定 profile 的详细信息。"""
+    from agents.auth_profiles import load_profile, get_active_profile  # 导入 profile 函数
+
+    # 如果未指定名称，使用当前激活的 profile
+    name = profile_name or get_active_profile(config)
+
+    try:
+        profile = load_profile(config, name)     # 加载 profile 配置
+
+        print(f"📋 Profile: {name}")
+        print(f"  provider: {profile.get('provider', 'openai')}")
+        print(f"  model: {profile.get('model', 'unknown')}")
+
+        # 显示 API Key 信息（脱敏）
+        if "api_keys" in profile:
+            keys = profile["api_keys"]
+            print(f"  api_keys: {len(keys)} 个 Key")
+            for i, k in enumerate(keys[:3]):      # 最多显示前 3 个
+                masked = f"{k[:8]}...{k[-4:]}" if len(k) > 12 else "***"
+                print(f"    [{i+1}] {masked}")
+            if len(keys) > 3:
+                print(f"    ... 还有 {len(keys) - 3} 个")
+        elif "api_key" in profile:
+            k = profile["api_key"]
+            masked = f"{k[:8]}...{k[-4:]}" if len(k) > 12 else "***"
+            print(f"  api_key: {masked}")
+
+        if "base_url" in profile:
+            print(f"  base_url: {profile['base_url']}")
+
+    except ValueError as e:
+        print(f"❌ {e}")
+
+
 # ── CLI 入口 ────────────────────────────────────────────────────────────
 
 def main():
@@ -259,6 +353,7 @@ def main():
     )
     parser.add_argument("--version", action="store_true", help="显示版本号")  # 版本参数
     parser.add_argument("--config", default="config.json", help="配置文件路径")  # 配置文件参数
+    parser.add_argument("--profile", type=str, default=None, help="使用指定的 auth profile（Step 64）")  # Step 64：profile 参数
 
     subparsers = parser.add_subparsers(dest="command", help="可用命令")  # 子命令解析器
 
@@ -289,9 +384,40 @@ def main():
     # ── dashboard 子命令 ──────────────────────────────────────────────
     subparsers.add_parser("dashboard", help="打开 Web UI")
 
+    # ── daemon 子命令（Step 63 新增）───────────────────────────────────
+    daemon_p = subparsers.add_parser("daemon", help="守护进程管理")
+    daemon_sub = daemon_p.add_subparsers(dest="daemon_cmd", help="daemon 子命令")
+    daemon_sub.add_parser("install", help="安装守护进程（开机自启）")
+    daemon_sub.add_parser("uninstall", help="卸载守护进程")
+    daemon_sub.add_parser("status", help="查看运行状态")
+    daemon_logs = daemon_sub.add_parser("logs", help="查看日志")
+    daemon_logs.add_argument("-n", "--lines", type=int, default=50, help="显示最近 N 行")
+
+    # ── profile 子命令（Step 64 新增）───────────────────────────────────
+    profile_p = subparsers.add_parser("profile", help="Auth Profile 管理")
+    profile_sub = profile_p.add_subparsers(dest="profile_cmd", help="profile 子命令")
+    profile_sub.add_parser("list", help="列出所有 profiles")
+    profile_show = profile_sub.add_parser("show", help="显示 profile 详情")
+    profile_show.add_argument("name", nargs="?", default=None, help="Profile 名称（默认显示 active）")
+
+    # ── hooks 子命令（Step 70 新增）─────────────────────────────────────
+    # hooks 是 Hook 扩展的管理入口，目前支持 gmail 子命令
+    hooks_p = subparsers.add_parser("hooks", help="Hook 扩展管理")
+    hooks_sub = hooks_p.add_subparsers(dest="hooks_cmd", help="hooks 子命令")
+    # gmail 子命令：管理 Gmail Hook 的授权
+    gmail_p = hooks_sub.add_parser("gmail", help="Gmail Hook 管理")
+    gmail_sub = gmail_p.add_subparsers(dest="gmail_cmd", help="gmail 子命令")
+    # gmail setup：引导用户完成 OAuth 2.0 授权（只需运行一次）
+    gmail_sub.add_parser("setup", help="完成 Gmail OAuth 2.0 授权（打开浏览器，只需运行一次）")
+
     # ── 解析参数 ──────────────────────────────────────────────────────
     args = parser.parse_args()
     config = load_config(args.config)          # 加载配置文件
+
+    # Step 64：设置 profile 环境变量（供 agent.py 读取）
+    if args.profile:
+        os.environ["OPENCLAW_PROFILE"] = args.profile
+        print(f"📌 使用 profile: {args.profile}")
 
     # ── 处理 --version ────────────────────────────────────────────────
     if args.version:
@@ -300,15 +426,15 @@ def main():
 
     # ── 无子命令时，默认启动 Gateway ──────────────────────────────────
     if args.command is None:
-        asyncio.run(cmd_gateway_start(config))
+        cmd_gateway_start(config)
         return
 
     # ── 路由到各子命令处理函数 ───────────────────────────────────────
     if args.command == "gateway":
         if args.gateway_cmd == "start":
-            asyncio.run(cmd_gateway_start(config))
+            cmd_gateway_start(config)
         elif args.gateway_cmd == "status":
-            asyncio.run(cmd_gateway_status(config))
+            cmd_gateway_status(config)
         elif args.gateway_cmd == "stop":
             cmd_gateway_stop(config)
         elif args.gateway_cmd == "restart":
@@ -335,6 +461,40 @@ def main():
 
     elif args.command == "dashboard":
         cmd_dashboard(config)
+
+    elif args.command == "daemon":
+        # Step 63：daemon 守护进程管理
+        if args.daemon_cmd == "install":
+            cmd_daemon_install()
+        elif args.daemon_cmd == "uninstall":
+            cmd_daemon_uninstall()
+        elif args.daemon_cmd == "status":
+            cmd_daemon_status()
+        elif args.daemon_cmd == "logs":
+            cmd_daemon_logs(args.lines or 50)
+        else:
+            daemon_p.print_help()
+
+    elif args.command == "profile":
+        # Step 64：profile 管理
+        if args.profile_cmd == "list":
+            cmd_profile_list(config)
+        elif args.profile_cmd == "show":
+            cmd_profile_show(config, getattr(args, 'name', None))
+        else:
+            profile_p.print_help()
+
+    elif args.command == "hooks":
+        # Step 70：hooks 扩展管理（目前支持 gmail 子命令）
+        if args.hooks_cmd == "gmail":
+            if args.gmail_cmd == "setup":
+                # 引导用户完成 Gmail OAuth 2.0 授权，打开浏览器，只需运行一次
+                from hooks.gmail_auth import setup_oauth
+                setup_oauth()  # 执行交互式授权流程，成功后保存 token
+            else:
+                gmail_p.print_help()  # 未知 gmail 子命令，显示帮助
+        else:
+            hooks_p.print_help()  # 未知 hooks 子命令，显示帮助
 
     else:
         parser.print_help()

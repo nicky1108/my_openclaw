@@ -7,6 +7,88 @@
 
 ---
 
+## [v9.0] - 2026-03-29
+
+### 🚀 重大更新：对话体验增强 + Skill 智能搜索安装 + 用量追踪
+
+v9.0 聚焦于用户使用体验的全面提升，修复了多个 WebUI 核心交互问题，并新增 Skill 在线搜索安装能力。
+
+---
+
+### ✨ 新功能
+
+#### Skill 在线搜索与安装
+| 功能 | 描述 |
+|------|------|
+| `skill_search` 工具 | 在 GitHub 上搜索 openclaw-skill，返回名称、描述、Star 数、安装链接 |
+| `skill_install` 工具 | 支持 GitHub zip URL / GitHub tree URL / 本地 zip / ClawHub slug 安装 |
+| GitHub 子目录支持 | 自动解析 `github.com/owner/repo/tree/branch/path` 格式，精准提取子路径 Skill |
+| 安装交互规范 | SOUL.md 规范：搜索 -> 展示结果 -> 用户确认 -> 安装，禁止自动降级创建 |
+
+#### 会话体验增强
+| 功能 | 描述 |
+|------|------|
+| 会话自动标题 | 首轮对话后自动调用 LLM 生成话题标题，替换 Session ID 显示 |
+| 导航切换状态保持 | 切换导航后返回聊天页面，保留消息列表和"正在思考"状态 |
+| WebSocket 重连同步 | 切换回聊天页面时自动加载历史消息，同步 Agent 运行中产生的内容 |
+
+#### 用量统计
+| 功能 | 描述 |
+|------|------|
+| Token 用量追踪 | TraceEvent 记录 prompt_tokens / completion_tokens / total_tokens |
+| 用量 API 修复 | `/api/usage` 正确读取 trace.jsonl，按天聚合用量数据 |
+
+---
+
+### 🐛 Bug 修复
+
+| 问题 | 根因 | 修复 |
+|------|------|------|
+| 导航切换后丢失"正在思考"状态 | ChatView 组件 unmount 后状态丢失 | 将消息和处理状态提升到 App.tsx 持久化 |
+| 切换导航后出现重复"已连接"消息 | connected 事件被重复添加到消息列表 | connected 事件不写入持久化列表 |
+| 用量统计无数据 | trace 文件路径不匹配 + 未启用 trace | 修正路径、config.json 启用 trace、补充 token 字段 |
+| 会话标题显示 Session ID | WebSocket 路径未集成话题生成 | gateway.py 首轮对话后异步生成话题 |
+| Session.from_dict 缺少字段 | `interrupt_requested` 等字段未恢复 | 补充 from_dict 字段恢复 |
+| Skill 工具注册失败 | Schema 嵌套格式与注册函数扁平格式不匹配 | 统一为扁平格式 |
+| Skill 搜索/下载失败 | httpx 继承系统代理导致 SSL 握手失败 | AsyncHTTPTransport(proxy=None) 绕过代理 |
+| Skill 安装后找不到 | 仓库 zip 包含多个 Skill，安装器取错目录 | 新增 _find_skill_root() 递归查找 SKILL.md |
+| 输入法回车误发送 | Enter 直接发送消息，切换英文时触发 | Enter 改为换行，Ctrl+Enter 发送 |
+
+---
+
+### 🔄 改进
+
+| 改进项 | 描述 |
+|------|------|
+| 发送快捷键 | Enter 换行，Ctrl/Cmd+Enter 发送，避免输入法回车误发 |
+| 下载超时 | `_download_zip` 超时从 30s 增加到 60s，适应大仓库 zip |
+| 错误排查文档 | 新增 Skill 安装问题排查记录（4 个子问题 + 修复方案） |
+
+---
+
+### 📁 修改文件
+
+```
+core/
+├── skill_installer.py    # 新增 search_skills()、_find_skill_root()、代理绕过、GitHub tree URL 解析
+├── trace.py              # TraceEvent 新增 token 用量字段
+├── topic.py              # 话题生成 LLM 调用修复
+├── session.py            # from_dict 补充缺失字段
+├── session_manager.py    # Session 恢复逻辑修复
+tools/
+├── skill_tools.py        # 新增 skill_search / skill_install 工具，扁平 Schema 格式
+gateway/
+├── gateway.py            # WebSocket 路径集成话题生成
+server.py                 # 用量 API 修复、Skill 工具注册修复
+config.json               # 启用 trace
+web/src/
+├── App.tsx               # 会话状态提升持久化
+├── views/ChatView.tsx    # 状态恢复 + 发送快捷键改为 Ctrl+Enter
+错误排查.md                # 新增 Skill 安装问题排查记录
+```
+
+---
+
 ## [v8.0] - 2026-03-29
 
 ### 🚀 重大更新：Web UI 丰富化 + CLI 命令体系 + 分发体系

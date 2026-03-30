@@ -137,6 +137,10 @@ class Session:
             "messages":       self.messages,   # 完整消息历史，to_dict() 里没有这个字段
             "fast_mode":      self.fast_mode,  # [Upgrade32] session 级 fast_mode 开关，None 表示未设置
             "topic":          self.topic,      # [Upgrade38] 会话话题标题，首轮对话后自动生成
+            # Upgrade45C：保存 agent 运行状态字段
+            "agent_running":      self.agent_running,
+            "interrupt_requested": self.interrupt_requested,
+            "in_flight_prompt":   self.in_flight_prompt,
         }
 
     @classmethod
@@ -170,6 +174,11 @@ class Session:
         instance.messages       = data["messages"]           # 恢复完整消息历史
         instance.fast_mode      = data.get("fast_mode")      # [Upgrade32] 恢复 fast_mode 开关（旧文件无此字段时为 None）
         instance.topic          = data.get("topic")          # [Upgrade38] 恢复话题标题（旧文件无此字段时为 None）
+        # Upgrade45C 修复：恢复 agent_running 和 interrupt_requested 字段（旧文件无此字段时给默认值）
+        instance.agent_running      = data.get("agent_running", False)
+        instance.interrupt_requested = data.get("interrupt_requested", False)
+        # Upgrade45C 修复：恢复 in_flight_prompt 字段（旧文件无此字段时为 None）
+        instance.in_flight_prompt   = data.get("in_flight_prompt")
 
         return instance
 

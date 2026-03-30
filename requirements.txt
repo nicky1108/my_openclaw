@@ -33,3 +33,7 @@ keyring>=24.0.0          # 系统密钥链适配器
 ddgs>=9.0.0              # DuckDuckGo 搜索
 html2text>=2020.1.16     # HTML 转 Markdown
 dingtalk-stream>=0.24.0  # 钉钉 Stream 模式
+
+# ── 可选：浏览器自动化 ────────────────────────────────
+playwright>=1.40.0       # Playwright Chromium（Step 73 Browser 工具）
+                         # 安装后还需运行：playwright install chromium

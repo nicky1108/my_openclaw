@@ -1,11 +1,15 @@
 """
-core/llm_client.py — LLM 客户端：支持多模型 Fallback
+core/llm_client.py — LLM 客户端：支持多模型 Fallback + API Key 轮换
 Upgrade 11：
   1. 从 config.json 的 llm 字段读取模型链配置（主模型 + 备用列表）
   2. 主模型失败时，自动按顺序切换备用模型，用户无感知
   3. 每个 provider 支持独立重试 + 指数退避
   4. 保留原有接口：chat() 返回 dict，stream_chat() 逐块 yield dict
      （保证 agent.py / memory_store.py / compactor.py 零改动）
+
+Step 64 新增：
+  5. API Key 轮换：支持多 Key，429 时自动切换
+  6. Auth Profiles：支持多账号配置切换
 
 原有功能保留：
   - async chat()：支持 tools 参数（原生 function calling），返回 assistant dict
@@ -21,10 +25,13 @@ from datetime import datetime           # 用于 _log_thinking() 记录时间戳
 from pathlib import Path                # 用于 _log_thinking() 构建日志目录路径
 from typing import AsyncGenerator, AsyncIterator, Optional  # AsyncGenerator 用于 _stream_with_thinking 的返回类型注解；Optional 用于 Upgrade32 session_fast_mode 参数
 
-from openai import AsyncOpenAI, RateLimitError, APIStatusError, APITimeoutError
+from openai import AsyncOpenAI, RateLimitError, APIStatusError, APITimeoutError, AuthenticationError
 
 from core.model_config import load_llm_config, ProviderConfig, LLMChainConfig
 from core.config_loader import load_config  # 用于读取整个 config.json（thinking 配置块在顶层，不在 llm 子块里）
+
+# Step 64 新增：导入 KeyPool
+from agents.api_key_rotation import KeyPool, KeyStatus
 
 logger = logging.getLogger(__name__)
 
@@ -100,19 +107,94 @@ def _error_reason(error: Exception) -> str:
 # ──────────────────────────────────────────────────────────────
 
 class _ProviderClient:
-    """封装单个 provider 的 AsyncOpenAI 客户端"""
+    """
+    封装单个 provider 的 AsyncOpenAI 客户端。
+
+    Step 64 新增：
+    - 内置 KeyPool，支持多 Key 轮换
+    - 429 时自动切换到下一个 Key
+    - 401 时标记 Key 为失效
+    """
 
     def __init__(self, cfg: ProviderConfig):
         self.cfg = cfg
+
+        # Step 64：初始化 KeyPool
+        keys = cfg.get_api_keys()                # 获取所有可用的 Key
+        self.key_pool = KeyPool(keys)            # 创建 KeyPool 实例
+
+        # 当前使用的 API Key（初始取第一个）
+        self._current_key = self.key_pool.get_next_key() or ""
+
         # 初始化 AsyncOpenAI 客户端（支持自定义 base_url，兼容 Ollama 等本地服务）
         self._client = AsyncOpenAI(
-            api_key=cfg.get_api_key() or "placeholder",  # 本地服务不需要真实 key
+            api_key=self._current_key or "placeholder",  # 本地服务不需要真实 key
             base_url=cfg.base_url,
         )
 
     @property
     def name(self) -> str:
+        """返回 provider 名称（用于日志）"""
         return f"{self.cfg.provider}/{self.cfg.model}"
+
+    def _refresh_client(self, key: str):
+        """
+        刷新 AsyncOpenAI 客户端（切换 API Key 时使用）。
+
+        参数：
+            key: 新的 API Key
+        """
+        self._current_key = key
+        self._client = AsyncOpenAI(
+            api_key=key or "placeholder",
+            base_url=self.cfg.base_url,
+        )
+        logger.debug(f"[ProviderClient] 切换到新 Key: {key[:8]}...")
+
+    def _rotate_key_on_error(self, error: Exception) -> bool:
+        """
+        遇到错误时尝试轮换 Key。
+
+        参数：
+            error: API 调用异常
+
+        返回：
+            bool: True 表示已轮换到新 Key，可以重试；False 表示无法轮换
+        """
+        error_str = str(error).lower()
+
+        # 判断是 rate limit（429）
+        if isinstance(error, RateLimitError) or "rate_limit" in error_str or "429" in error_str:
+            # 标记当前 Key 为限速状态
+            # 尝试从错误响应中获取 retry-after（默认 60 秒）
+            retry_after = 60
+            if hasattr(error, 'response') and error.response:
+                retry_after_header = error.response.headers.get('retry-after')
+                if retry_after_header:
+                    try:
+                        retry_after = int(retry_after_header)
+                    except ValueError:
+                        pass
+            self.key_pool.mark_rate_limited(self._current_key, retry_after)
+            logger.warning(f"[ProviderClient] Key 被限速，标记为受限 {retry_after}s")
+
+        # 认证错误（401）
+        elif isinstance(error, AuthenticationError) or "authentication" in error_str or "401" in error_str or "invalid" in error_str:
+            self.key_pool.mark_failed(self._current_key)
+            logger.error(f"[ProviderClient] Key 认证失败，标记为失效")
+
+        else:
+            # 其他错误，不轮换 Key
+            return False
+
+        # 尝试获取下一个可用 Key
+        next_key = self.key_pool.get_next_key()
+        if next_key:
+            self._refresh_client(next_key)
+            return True
+
+        # 没有可用的 Key 了
+        return False
 
     @staticmethod
     def _clean_messages(messages: list[dict]) -> list[dict]:
@@ -141,91 +223,120 @@ class _ProviderClient:
         发送对话请求，返回 assistant 消息 dict。
         格式与旧版 LLMClient.chat() 完全一致，保证上层调用方零改动。
         Upgrade22 新增：接受 thinking_params 参数，注入各 provider 的 thinking 字段。
+        Step 64 新增：支持 Key 轮换重试。
         """
-        # Upgrade16 调试：打印发送给 API 的消息，排查硅基流动 API 格式问题
-        import json
-        logger = logging.getLogger(__name__)
-        logger.info(f"[LLMClient] 发送消息数: {len(messages)}")
-        for i, msg in enumerate(messages[-4:]):  # 只打印最后 4 条，避免日志过长
-            role = msg.get("role", "?")
-            content = msg.get("content", "")[:100] if msg.get("content") else "(empty)"
-            tool_calls = msg.get("tool_calls", [])
-            tool_call_id = msg.get("tool_call_id", "")
-            logger.info(f"  [{i}] role={role}, content={content}..., tool_calls={len(tool_calls)}, tool_call_id={tool_call_id}")
+        # Step 64：Key 轮换重试循环
+        max_key_retries = len(self.key_pool.entries)  # 最多尝试所有 Key
 
-        # Upgrade16 修复：清洗消息格式，确保兼容不同 LLM 提供商
-        cleaned_messages = self._clean_messages(messages)
+        for key_attempt in range(max_key_retries):
+            # Upgrade16 调试：打印发送给 API 的消息，排查硅基流动 API 格式问题
+            import json
+            logger = logging.getLogger(__name__)
+            logger.info(f"[LLMClient] 发送消息数: {len(messages)}")
+            for i, msg in enumerate(messages[-4:]):  # 只打印最后 4 条，避免日志过长
+                role = msg.get("role", "?")
+                content = msg.get("content", "")[:100] if msg.get("content") else "(empty)"
+                tool_calls = msg.get("tool_calls", [])
+                tool_call_id = msg.get("tool_call_id", "")
+                logger.info(f"  [{i}] role={role}, content={content}..., tool_calls={len(tool_calls)}, tool_call_id={tool_call_id}")
 
-        # Upgrade16 修复：硅基流动 API 不支持 function calling，跳过 tools 参数
-        # 硅基流动的 base_url 特征：siliconflow.cn
-        is_siliconflow = "siliconflow" in (self.cfg.base_url or "")
+            # Upgrade16 修复：清洗消息格式，确保兼容不同 LLM 提供商
+            cleaned_messages = self._clean_messages(messages)
 
-        kwargs: dict = {
-            "model": self.cfg.model,
-            "messages": cleaned_messages,  # 使用清洗后的消息
-        }
-        if tools and not is_siliconflow:
-            kwargs["tools"] = tools
-            kwargs["tool_choice"] = "auto"
+            # Upgrade16 修复：硅基流动 API 不支持 function calling，跳过 tools 参数
+            # 硅基流动的 base_url 特征：siliconflow.cn
+            is_siliconflow = "siliconflow" in (self.cfg.base_url or "")
 
-        # [Upgrade22 新增] 注入 thinking 参数（各 provider 差异已由调用方 _inject_thinking_params 处理）
-        # thinking_params 为 None 或空 dict 时跳过，不影响已有逻辑
-        if thinking_params:
-            kwargs.update(thinking_params)   # 把 thinking/betas/extra_body 等字段合并进 kwargs
+            kwargs: dict = {
+                "model": self.cfg.model,
+                "messages": cleaned_messages,  # 使用清洗后的消息
+            }
+            if tools and not is_siliconflow:
+                kwargs["tools"] = tools
+                kwargs["tool_choice"] = "auto"
 
-        response = await self._client.chat.completions.create(**kwargs)
-        msg = response.choices[0].message
+            # [Upgrade22 新增] 注入 thinking 参数（各 provider 差异已由调用方 _inject_thinking_params 处理）
+            # thinking_params 为 None 或空 dict 时跳过，不影响已有逻辑
+            if thinking_params:
+                kwargs.update(thinking_params)   # 把 thinking/betas/extra_body 等字段合并进 kwargs
 
-        result: dict = {"role": "assistant", "content": msg.content or ""}
+            try:
+                response = await self._client.chat.completions.create(**kwargs)
+                msg = response.choices[0].message
 
-        if msg.tool_calls:
-            result["tool_calls"] = [
-                {
-                    "id": tc.id,
-                    "type": "function",
-                    "function": {
-                        "name": tc.function.name,
-                        "arguments": tc.function.arguments,
-                    },
-                }
-                for tc in msg.tool_calls
-            ]
+                result: dict = {"role": "assistant", "content": msg.content or ""}
 
-        # 附带 usage 供外部统计 token
-        result["_usage"] = response.usage
-        # [Upgrade22 新增] 附带 raw response 供上层 LLMClient 做 thinking 解析
-        # _response 是内部字段（下划线前缀），会在 LLMClient.chat() 里消费后删除，不会泄漏给 Agent
-        result["_response"] = response
+                if msg.tool_calls:
+                    result["tool_calls"] = [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.function.name,
+                                "arguments": tc.function.arguments,
+                            },
+                        }
+                        for tc in msg.tool_calls
+                    ]
 
-        return result
+                # 附带 usage 供外部统计 token
+                result["_usage"] = response.usage
+                # [Upgrade22 新增] 附带 raw response 供上层 LLMClient 做 thinking 解析
+                # _response 是内部字段（下划线前缀），会在 LLMClient.chat() 里消费后删除，不会泄漏给 Agent
+                result["_response"] = response
+
+                return result
+
+            except (RateLimitError, AuthenticationError, APIStatusError) as e:
+                # Step 64：尝试 Key 轮换
+                if self._rotate_key_on_error(e):
+                    logger.warning(f"[ProviderClient] Key 轮换重试 ({key_attempt + 1}/{max_key_retries})")
+                    continue  # 用新 Key 重试
+                else:
+                    raise  # 无法轮换，抛出异常
 
     async def stream_chat(self, messages: list[dict], tools: list[dict] | None = None,
                           thinking_params: dict | None = None):
-        """流式对话，逐块 yield 原始 chunk（供上层重新组装）
-        Upgrade22 新增：接受 thinking_params 参数，注入各 provider 的 thinking 字段。
         """
-        # Upgrade16 修复：清洗消息格式（与 chat() 共用同一逻辑）
-        cleaned_messages = self._clean_messages(messages)
+        流式对话，逐块 yield 原始 chunk（供上层重新组装）。
+        Upgrade22 新增：接受 thinking_params 参数，注入各 provider 的 thinking 字段。
+        Step 64 新增：支持 Key 轮换重试。
+        """
+        # Step 64：Key 轮换重试循环
+        max_key_retries = len(self.key_pool.entries)  # 最多尝试所有 Key
 
-        # Upgrade16 修复：硅基流动 API 不支持 function calling，跳过 tools 参数
-        is_siliconflow = "siliconflow" in (self.cfg.base_url or "")
+        for key_attempt in range(max_key_retries):
+            # Upgrade16 修复：清洗消息格式（与 chat() 共用同一逻辑）
+            cleaned_messages = self._clean_messages(messages)
 
-        kwargs: dict = {
-            "model": self.cfg.model,
-            "messages": cleaned_messages,
-            "stream": True,
-        }
-        if tools and not is_siliconflow:
-            kwargs["tools"] = tools
-            kwargs["tool_choice"] = "auto"
+            # Upgrade16 修复：硅基流动 API 不支持 function calling，跳过 tools 参数
+            is_siliconflow = "siliconflow" in (self.cfg.base_url or "")
 
-        # [Upgrade22 新增] 注入 thinking 参数（与 chat() 同逻辑，各 provider 差异已抹平）
-        if thinking_params:
-            kwargs.update(thinking_params)   # 把 thinking/betas/extra_body 等字段合并进 kwargs
+            kwargs: dict = {
+                "model": self.cfg.model,
+                "messages": cleaned_messages,
+                "stream": True,
+            }
+            if tools and not is_siliconflow:
+                kwargs["tools"] = tools
+                kwargs["tool_choice"] = "auto"
 
-        stream = await self._client.chat.completions.create(**kwargs)
-        async for chunk in stream:
-            yield chunk
+            # [Upgrade22 新增] 注入 thinking 参数（与 chat() 同逻辑，各 provider 差异已抹平）
+            if thinking_params:
+                kwargs.update(thinking_params)   # 把 thinking/betas/extra_body 等字段合并进 kwargs
+
+            try:
+                stream = await self._client.chat.completions.create(**kwargs)
+                async for chunk in stream:
+                    yield chunk
+                return  # 成功完成，退出函数
+            except (RateLimitError, AuthenticationError, APIStatusError) as e:
+                # Step 64：尝试 Key 轮换
+                if self._rotate_key_on_error(e):
+                    logger.warning(f"[ProviderClient] Stream Key 轮换重试 ({key_attempt + 1}/{max_key_retries})")
+                    continue  # 用新 Key 重试
+                else:
+                    raise  # 无法轮换，抛出异常
 
 
 # ──────────────────────────────────────────────────────────────
@@ -245,10 +356,22 @@ class LLMClient:
     Fallback 行为：
       - 主模型失败 max_retries_per_provider 次后，切换到下一个 provider
       - 所有 provider 都失败时，抛出 RuntimeError（展示友好错误消息）
+
+    Step 64 新增：
+      - 支持 auth profiles 切换（通过参数或 OPENCLAW_PROFILE 环境变量）
+      - 支持 API Key 轮换（429 自动切换）
     """
 
-    def __init__(self, config_path: str = "config.json"):
-        chain_cfg: LLMChainConfig = load_llm_config(config_path)
+    def __init__(self, config_path: str = "config.json", profile_name: str = None):
+        """
+        初始化 LLM 客户端。
+
+        参数：
+            config_path: 配置文件路径
+            profile_name: auth profile 名称（可选，优先级最高）
+        """
+        # Step 64：传递 profile_name 给 load_llm_config
+        chain_cfg: LLMChainConfig = load_llm_config(config_path, profile_name=profile_name)
         self._providers: list[_ProviderClient] = [
             _ProviderClient(cfg) for cfg in chain_cfg.all_providers()
         ]
@@ -621,7 +744,15 @@ class LLMClient:
                             f"provider_idx: {idx} | attempt: {attempt}"
                         )
                     # [Upgrade31] Stage 4: session:after — 非流式调用成功完成，记录 trace
-                    tracer.record(TraceStage.SESSION_AFTER, messages=messages, note="ok")
+                    # Upgrade45C：传入真实的 token usage 用于用量统计
+                    usage_dict = None
+                    if usage:
+                        usage_dict = {
+                            "prompt_tokens": getattr(usage, "prompt_tokens", 0),
+                            "completion_tokens": getattr(usage, "completion_tokens", 0),
+                            "total_tokens": getattr(usage, "total_tokens", 0),
+                        }
+                    tracer.record(TraceStage.SESSION_AFTER, messages=messages, note="ok", usage=usage_dict)
                     return result
 
                 except Exception as e:

@@ -5,6 +5,7 @@ Upgrade 05：CORS 白名单配置化 + Token 认证 + trust_command 工具注册
 Upgrade 07：Skill 多目录加载 + 工具隔离 + 文件监听热加载 + 斜杠命令
 Upgrade 08：Adapter 自动注册 + 渠道配置热重载 + 管理接口
 Upgrade 09：CSP 安全头 + 静态文件路径安全检查
+Step 65：Config 热重载 + Context Window Guard
 """
 
 import os                                  # 文件路径操作（拼接 Skill 目录、展开 ~）
@@ -41,6 +42,7 @@ from core.prompt_builder import PromptBuilder        # 构建 OpenAI function ca
 from core.session_manager import SessionManager      # 会话管理器（Session 持久化）
 from core.config_loader import load_config, get_allowed_origins  # Upgrade05：配置加载器
 from core.skill_watcher import SkillWatcher          # Upgrade07：Skill 文件监听器（热加载）
+from gateway.config_watcher import create_config_watcher  # Step 65：Config 热重载
 from agent import Agent                              # Agent 核心执行循环
 from gateway.gateway import Gateway                  # Gateway 消息路由层
 from gateway.protocol import EventFrame              # Upgrade07：event 帧（推送热加载通知）
@@ -330,12 +332,11 @@ def build_registry() -> ToolRegistry:
         agents_handler = agents_handlers[agents_tool_name]      # 对应的处理函数
         _register_from_schema(agents_tool_name, agents_handler, [agents_schema])  # 复用通用注册函数
 
-    # ── Upgrade42 新增：注册 skill_install 工具 ─────────────────────────────
-    # skill_install 用于安装 Skill（支持 ClawHub slug / GitHub URL / 本地 zip）
+    # ── Upgrade42 新增：注册 skill_install / skill_search 工具 ──────────────────
     for skill_inst_schema in skill_inst_schemas:
-        skill_inst_tool_name = skill_inst_schema["function"]["name"]  # 工具名（skill_install）
-        skill_inst_handler = skill_inst_handlers[skill_inst_tool_name]  # 对应的处理函数
-        _register_from_schema(skill_inst_tool_name, skill_inst_handler, [skill_inst_schema])  # 复用通用注册函数
+        skill_inst_tool_name = skill_inst_schema["name"]                   # 工具名（扁平格式）
+        skill_inst_handler = skill_inst_handlers[skill_inst_tool_name]     # 对应的处理函数
+        _register_from_schema(skill_inst_tool_name, skill_inst_handler, [skill_inst_schema])
 
     return registry
 
@@ -384,6 +385,7 @@ def build_base_system_prompt() -> str:
     Upgrade 13：读取 memory/MEMORY.md 摘要并注入，追加召回规则和去重规则。
     Upgrade 26：接入 BootstrapBudget 预算管理，支持多身份文件注入和 token 截断。
     Upgrade 36：注入 NO_REPLY 静默标记说明（从 config.json 读取，支持自定义）。
+    Step 67：集成 Bootstrap Files Hook，自动注入上下文文件。
     """
     from core.bootstrap_budget import bootstrap_budget
 
@@ -595,6 +597,59 @@ def build_base_system_prompt() -> str:
 - 出错时（应该告知错误，而不是静默）
 """
 
+    # ── Step 67：注入上下文文件内容 ──────────────────────────────────────────
+    try:
+        from hooks.bundled.bootstrap_files_hook import inject_bootstrap_context
+        import asyncio
+        
+        # 构建基础提示词（移除f-string前缀以便处理）
+        base_prompt_lines = [
+            "你是一个智能助手，可以使用工具帮助用户完成任务。",
+            "",
+            "## 你的身份",
+            "",
+            f"你的名字是「{agent_name}」。当用户问你是谁、你叫什么名字时，请回答你是{agent_name}。",
+            f"{agent_emoji} {agent_name} 是一个 AI 助手，专注于帮助用户解决问题、写代码、查资料。",
+            identity_section,
+            memory_summary_section,
+            "## 重要规则",
+            # ... 其他规则内容保持不变
+        ]
+        
+        # 简化处理：直接返回增强版提示词
+        enhanced_prompt = asyncio.run(inject_bootstrap_context(
+            base_prompt, 
+            config=config,
+            search_paths=[".", "docs", "context"],
+            exclude_files=["MEMORY.md"]
+        ))
+        logger.info("[Bootstrap Hook] 上下文文件注入完成")
+        return enhanced_prompt
+    except Exception as e:
+        logger.error(f"[Bootstrap Hook] 上下文注入失败: {e}")
+        # 失败时返回原始提示词
+        return base_prompt
+
+    # ── Step 67：注入上下文文件内容 ──────────────────────────────────────────
+    # 导入 Bootstrap Files Hook
+    try:
+        from hooks.bundled.bootstrap_files_hook import inject_bootstrap_context
+        import asyncio
+        
+        # 使用 asyncio.run 在同步函数中调用异步函数
+        enhanced_prompt = asyncio.run(inject_bootstrap_context(
+            base_prompt, 
+            config=config,
+            search_paths=[".", "docs", "context"],
+            exclude_files=["MEMORY.md"]  # 避免重复注入
+        ))
+        logger.info("[Bootstrap Hook] 上下文文件注入完成")
+        return enhanced_prompt
+    except Exception as e:
+        logger.error(f"[Bootstrap Hook] 上下文注入失败: {e}")
+        # 失败时返回基础提示词
+        return base_prompt
+
 
 # ── 全局模块实例（在 lifespan 中初始化）──────────────────────────────────────
 # 用模块级变量存储，方便各路由函数访问
@@ -728,6 +783,11 @@ async def lifespan(app: FastAPI):
         enable_keyword_filter=False,  # 禁用关键词过滤（示例默认禁用）
         enable_session_stats=True,    # 启用会话统计
     )
+    
+    # ── Step 67：加载新的内置 Hook 包 ──────────────────────────────────────────
+    from hooks.hook_loader import load_bundled_hooks
+    hook_load_results = await load_bundled_hooks(config)
+    logger.info(f"[Server] 内置 Hook 包加载完成: {hook_load_results['summary']['status']}")
 
     # 创建 Agent（Upgrade07：传入 skill_loader，支持斜杠命令路由）
     agent = Agent(
@@ -788,6 +848,10 @@ async def lifespan(app: FastAPI):
     )
     skill_watcher.start()                                      # 启动后台监听线程
     app.state.skill_watcher = skill_watcher                    # 挂到 app.state，shutdown 时停止
+
+    # ── Step 71 新增：把 pairing 配置挂到 app.state，供 PairingAuthMiddleware 读取
+    # middleware 在 lifespan 之外无法直接访问局部变量 config，通过 app.state 传递
+    app.state.pairing_config = config.get("pairing", {})     # pairing 配置块（enabled 等）
 
     # ── Upgrade08：自动扫描注册所有 channels/*.py 里的 Adapter ─────────────────
     auto_register_adapters("channels")                         # 扫描并注册所有 Adapter 类
@@ -851,11 +915,93 @@ async def lifespan(app: FastAPI):
         loop.add_signal_handler(signal.SIGHUP, _handle_sighup)
         logger.info("[Server] SIGHUP 热重载已注册")
 
-    logger.info("[Server] 启动完成，Skill Watcher 已启动")
+    # ── Step 65：启动 Config 热重载监听 ───────────────────────────────────────
+    def _on_config_reload(new_config: dict):
+        """
+        config.json 热重载回调。
+
+        当配置文件被修改时，此函数被调用。
+        根据新配置更新各模块的状态。
+        """
+        # 更新 config_loader 的缓存
+        from core.config_loader import _config_cache
+        _config_cache.clear()
+        _config_cache.update(new_config)
+
+        # 更新 Agent 的 Context Window Guard（如果模型变了）
+        if agent and hasattr(agent, '_context_guard'):
+            new_model = new_config.get("llm", {}).get("primary", {}).get("model")
+            if new_model:
+                agent._context_guard.update_model(new_model)
+
+            # 更新阈值
+            guard_cfg = new_config.get("context_window_guard", {})
+            if guard_cfg:
+                agent._context_guard_enabled = guard_cfg.get("enabled", True)
+
+        logger.info("[Config] 配置已更新，热重载字段立即生效")
+
+    config_watcher = create_config_watcher(
+        config_path="config.json",
+        on_reload=_on_config_reload,
+        config=config,
+    )
+    if config_watcher:
+        app.state.config_watcher = config_watcher  # 挂到 app.state，shutdown 时停止
+
+    logger.info("[Server] 启动完成，Skill Watcher 和 Config Watcher 已启动")
+
+    # ── Step 70：启动 GmailWatcher（Gmail Hook 触发）─────────────────────────
+    # 从配置读取 gmail_hook 配置块，enabled=false 时 GmailWatcher.start() 会直接返回
+    gmail_config = config.get("gmail_hook", {})
+    if gmail_config.get("enabled", False):
+        # 延迟导入，仅在启用时才引入 GmailWatcher（避免未安装 google-auth 时报错）
+        from hooks.gmail_hook import GmailWatcher
+
+        async def _trigger_gmail_agent(prompt: str, context: dict) -> None:
+            """
+            Gmail 邮件触发的 Agent 回调。
+            把邮件 prompt 包装成 IncomingMessage 注入 Gateway，
+            复用现有的 handle_channel_message 路径（含会话管理、System Prompt 注入等）。
+            """
+            import time as _time                                # 生成时间戳用于唯一消息 ID
+            from channels.types import IncomingMessage         # 统一入站消息格式
+
+            # 构造模拟的 IncomingMessage，channel_id 固定为 "gmail"
+            # user_id 固定为 "gmail_trigger"，每封邮件都进同一个 Gmail 专属会话
+            fake_msg = IncomingMessage(
+                channel_id="gmail",                            # 渠道标识，用于路由和日志
+                user_id="gmail_trigger",                       # 固定用户 ID，保持会话连续性
+                text=prompt,                                   # 邮件触发的 prompt
+                message_id=f"gmail_{int(_time.time())}",       # 唯一消息 ID，防去重误判
+            )
+            # 调用 Gateway 渠道消息入口（与钉钉等外部渠道走相同路径）
+            await gateway.handle_channel_message(fake_msg)
+
+        # 创建 GmailWatcher 实例，注入配置和触发回调
+        gmail_watcher = GmailWatcher(gmail_config, _trigger_gmail_agent)
+        # 用 asyncio.create_task 在后台启动，不阻塞 lifespan（不 await）
+        asyncio.create_task(gmail_watcher.start())
+        # 把 watcher 实例挂到 app.state，shutdown 时可以调用 stop()
+        app.state.gmail_watcher = gmail_watcher
+        logger.info("[Gmail] GmailWatcher 已启动")
+    else:
+        # gmail_hook.enabled=false 时记录 debug 日志，不启动任何后台任务
+        logger.debug("[Gmail] gmail_hook.enabled=false，跳过 GmailWatcher 启动")
 
     yield  # FastAPI 在此暂停，等待应用退出信号
 
     # ── Shutdown ─────────────────────────────────────────────────────────────
+    # Step 65：停止 Config 热重载监听
+    if hasattr(app.state, "config_watcher") and app.state.config_watcher:
+        app.state.config_watcher.stop()
+        logger.info("[Server] Config Watcher 已停止")
+
+    # Step 70：停止 GmailWatcher（如果已启动）
+    if hasattr(app.state, "gmail_watcher") and app.state.gmail_watcher:
+        app.state.gmail_watcher.stop()   # 置 _running=False，等待轮询循环自然退出
+        logger.info("[Server] GmailWatcher 已停止")
+
     # Upgrade20：停止定时任务调度器（优雅关闭，不强制中断正在执行的任务）
     cron_manager.stop()
 
@@ -906,6 +1052,84 @@ app = FastAPI(
 # Upgrade09：注册安全响应头中间件（必须在路由定义之前）
 app.add_middleware(SecurityHeadersMiddleware)
 
+
+# ── Step 71 新增：Pairing Token 验证中间件 ──────────────────────────────────
+# 当 config.json 中 pairing.enabled=true 时，所有 HTTP 请求需要携带有效 Bearer token
+# 跳过 pairing 端点本身、health check、文档等公开路径
+class PairingAuthMiddleware(BaseHTTPMiddleware):
+    """
+    Step 71 新增：Pairing 设备认证中间件。
+    
+    在 pairing.enabled=true 时：
+      - 所有 HTTP 请求必须携带 Authorization: Bearer <token>
+      - token 由 PairingManager.confirm_pairing() 颁发
+      - 跳过 pairing 端点本身和 health 等公开路径
+    
+    pairing.enabled=false（默认）时：
+      - 中间件透传所有请求，不做任何验证
+      - 向后兼容现有部署，不影响未配置 pairing 的用户
+    """
+
+    async def dispatch(self, request: StarletteRequest, call_next):
+        """
+        拦截 HTTP 请求，检查 Pairing token。
+        
+        跳过规则：
+          1. pairing.enabled=false → 全部放行
+          2. 公开路径（/pairing/*、/health、/docs）→ 放行
+          3. WebSocket 升级请求 → 放行（WebSocket 有自己的认证机制）
+        """
+        # 从 app.state 读取配置（在 lifespan 中设置）
+        # 如果 app.state 没有 config，说明尚未初始化或 pairing 未配置，直接放行
+        config = getattr(request.app.state, "pairing_config", {})
+        if not config.get("enabled", False):
+            # pairing 未启用，直接放行所有请求（默认行为）
+            return await call_next(request)
+
+        # 定义不需要认证的公开路径前缀
+        # /pairing/* 必须放行，否则设备无法完成配对
+        # /health 用于负载均衡器健康检查
+        # /docs 和 /openapi.json 是 FastAPI 自动文档
+        skip_prefixes = (
+            "/pairing/",     # 配对端点（request/confirm/devices）
+            "/health",       # 健康检查
+            "/docs",         # Swagger UI
+            "/openapi.json", # OpenAPI Schema
+        )
+
+        # 检查请求路径是否在公开路径列表中
+        path = request.url.path
+        if any(path.startswith(prefix) for prefix in skip_prefixes):
+            return await call_next(request)  # 公开路径，直接放行
+
+        # WebSocket 升级请求不在此中间件处理（WebSocket 有独立的认证流程）
+        if request.headers.get("upgrade", "").lower() == "websocket":
+            return await call_next(request)  # WebSocket 连接，直接放行
+
+        # 从 Authorization 头提取 Bearer token
+        auth_header = request.headers.get("Authorization", "")
+        # 去掉 "Bearer " 前缀，提取 token 值
+        token = auth_header.replace("Bearer ", "").strip() if auth_header else ""
+
+        # 验证 token 有效性（查询 PairingManager 的已配对设备表）
+        from pairing.pairing_manager import get_pairing_manager  # 延迟导入
+        manager = get_pairing_manager()
+
+        if not manager.verify_token(token):
+            # token 无效或缺失，返回 401 未授权
+            from starlette.responses import JSONResponse as StarletteJSONResponse
+            return StarletteJSONResponse(
+                {"error": "未授权，请先完成设备配对"},
+                status_code=401,
+            )
+
+        # token 有效，放行请求
+        return await call_next(request)
+
+
+# 注册 Pairing 认证中间件（在 CORS 之前注册，确保 CORS 预检请求不被拦截）
+app.add_middleware(PairingAuthMiddleware)
+
 # Upgrade05：CORS 中间件，从 config.json 读取白名单域名
 app.add_middleware(
     CORSMiddleware,
@@ -920,6 +1144,74 @@ app.add_middleware(
 
 
 # ── HTTP 路由 ──────────────────────────────────────────────────────────────
+
+# ── Step 71 新增：Pairing 配对端点 ──────────────────────────────────────────
+
+@app.post("/pairing/request")
+async def pairing_request(request: Request):
+    """
+    Step 71 新增：设备发起配对请求。
+    
+    设备端调用此接口后，服务端终端会显示 6 位配对码。
+    用户看到配对码后在设备端调用 /pairing/confirm 完成配对。
+    """
+    from pairing.pairing_manager import get_pairing_manager  # 延迟导入避免循环依赖
+
+    # 解析请求体，获取设备标识（设备端提供，用于在终端展示）
+    body = await request.json()                                # 解析 JSON 请求体
+    device_id = body.get("device_id", "unknown-device")       # 设备标识，默认 "unknown-device"
+
+    manager = get_pairing_manager()                            # 获取 PairingManager 单例
+    manager.initiate_pairing(device_id)                        # 生成配对码并在终端显示
+
+    # 返回提示信息（不返回配对码，码只在终端显示，防止被中间人截获）
+    return {
+        "status": "pending",                                   # 状态：等待用户确认
+        "message": "配对码已显示在服务端终端，请查看并在设备端输入",
+        "expires_in_seconds": 180,                             # 配对码有效期（秒）
+    }
+
+
+@app.post("/pairing/confirm")
+async def pairing_confirm(request: Request):
+    """
+    Step 71 新增：用户输入配对码，完成设备配对。
+    
+    配对成功后返回 access_token，设备端保存此 token，
+    后续所有请求携带 Authorization: Bearer <token>。
+    """
+    from pairing.pairing_manager import get_pairing_manager  # 延迟导入避免循环依赖
+    from fastapi.responses import JSONResponse               # JSON 响应（自定义状态码）
+
+    body = await request.json()                                # 解析 JSON 请求体
+    code = body.get("code", "")                               # 用户输入的 6 位配对码
+
+    manager = get_pairing_manager()                            # 获取 PairingManager 单例
+    token = manager.confirm_pairing(code)                      # 验证配对码并生成 token
+
+    if not token:
+        # 配对码无效或已过期，返回 400 错误
+        return JSONResponse(
+            {"status": "failed", "reason": "无效或已过期的配对码"},
+            status_code=400,
+        )
+
+    # 配对成功，返回 access_token
+    return {
+        "status": "success",                                   # 状态：配对成功
+        "access_token": token,                                 # 设备端保存此 token
+    }
+
+
+@app.get("/pairing/devices")
+async def pairing_list_devices():
+    """
+    Step 71 新增：列出所有已配对设备（脱敏展示）。
+    """
+    from pairing.pairing_manager import get_pairing_manager  # 延迟导入
+
+    manager = get_pairing_manager()                            # 获取 PairingManager 单例
+    return {"devices": manager.list_devices()}                 # 返回脱敏后的设备列表
 
 @app.get("/")
 async def root():
@@ -1000,6 +1292,76 @@ async def list_skills():
     返回各 Skill 的名称、描述、版本、工具数量、路径、白名单等。
     """
     return {"skills": skill_loader.list_skills()}  # 调用 SkillLoader 的 list_skills 方法
+
+
+# ── Step 72 新增：Model Catalog REST 接口 ─────────────────────────────────────
+
+@app.get("/api/models")
+async def api_list_models(provider: str = None):
+    """
+    Step 72 新增：列出 Model Catalog 中的所有模型（可按 provider 过滤）。
+    
+    可选查询参数：
+        provider: "anthropic" 或 "openai"，不传则返回全部
+    
+    示例：
+        GET /api/models
+        GET /api/models?provider=anthropic
+    """
+    from agents.model_catalog import list_models  # 延迟导入，仅在路由被调用时引入
+
+    models = list_models(provider=provider)  # 按 provider 过滤（None 时返回全部）
+    return {"models": models, "total": len(models)}
+
+
+@app.get("/api/models/find")
+async def api_find_model(
+    supports_vision: bool = None,
+    supports_thinking: bool = None,
+    provider: str = None,
+    max_cost_per_1k: float = None,
+    strengths_contains: str = None,
+):
+    """
+    Step 72 新增：按需求筛选最合适的模型。
+    
+    返回满足所有条件中价格最低的模型 ID 和详情。
+    任何参数都是可选的，不传则不过滤该维度。
+    
+    示例：
+        GET /api/models/find?supports_thinking=true
+        GET /api/models/find?provider=anthropic&max_cost_per_1k=0.001
+    """
+    from agents.model_catalog import find_model, get_model_info  # 延迟导入
+
+    # 构建 requirements 字典（只包含用户传入的非 None 参数）
+    requirements = {}
+    if supports_vision is not None:
+        requirements["supports_vision"] = supports_vision        # 视觉能力要求
+    if supports_thinking is not None:
+        requirements["supports_thinking"] = supports_thinking    # Thinking 能力要求
+    if provider is not None:
+        requirements["provider"] = provider                      # 指定提供商
+    if max_cost_per_1k is not None:
+        requirements["max_cost_per_1k"] = max_cost_per_1k        # 价格上限
+    if strengths_contains is not None:
+        requirements["strengths_contains"] = strengths_contains  # 能力标签要求
+
+    model_id = find_model(requirements)  # 查找满足条件的最便宜模型
+
+    if model_id is None:
+        # 没有模型满足条件，返回 404
+        from fastapi.responses import JSONResponse
+        return JSONResponse(
+            {"model": None, "reason": "没有模型满足条件"},
+            status_code=404,
+        )
+
+    # 返回模型 ID 和详细信息
+    return {
+        "model": model_id,             # 推荐模型 ID
+        "info": get_model_info(model_id),  # 模型完整属性
+    }
 
 
 # ── Upgrade43A 新增：Web UI 丰富化 REST API 接口 ────────────────────────────
@@ -1095,16 +1457,20 @@ async def api_session_history(session_id: str):
 async def api_usage(request: Request):
     """
     Upgrade43C 新增：Token 使用统计接口。
-    读取 trace.jsonl（Upgrade 31 写入），统计每天的 token 用量和请求数。
+    读取 trace.jsonl，统计每天的 token 用量和请求数。
+    Upgrade45C 修复：使用正确的 trace 文件路径和字段名。
     供 Web UI 的 Usage 趋势图使用。
     """
     import json                                        # JSON 解析模块
-    from collections import defaultdict                # 默认值字典
     from datetime import datetime, timedelta           # 日期时间处理
 
     # 从 query 参数读取天数，默认 7 天
     days = int(request.query_params.get("days", "7"))  # 获取 days 参数，默认 7
-    trace_file = Path("trace.jsonl")                   # trace 文件路径
+
+    # Upgrade45C 修复：使用正确的 trace 文件路径（从 config 读取，默认 data/logs/trace.jsonl）
+    config = load_config()
+    diagnostics = config.get("diagnostics", {})
+    trace_file = Path(diagnostics.get("trace_file", "data/logs/trace.jsonl"))
 
     # 初始化最近 N 天的统计桶（确保没有数据的天也有 0 值）
     today = datetime.now().date()                      # 获取今天日期
@@ -1113,20 +1479,25 @@ async def api_usage(request: Request):
         d = str(today - timedelta(days=i))             # 计算第 i 天前的日期字符串
         daily_stats[d] = {"date": d, "total_tokens": 0, "requests": 0}  # 初始化当天统计
 
+    # Upgrade45C：读取 trace.jsonl 统计真实的 token 使用量
     if trace_file.exists():
-        # 逐行读取 trace.jsonl（每行是一个 JSON 事件）
         for line in trace_file.read_text(encoding="utf-8").splitlines():
             try:
                 event = json.loads(line.strip())       # 解析 JSON 行
-                # 只统计 LLM_COMPLETE 阶段的事件（有 token 数据）
-                if event.get("stage") != "LLM_COMPLETE":
-                    continue                            # 跳过非 LLM 完成事件
-                ts = event.get("timestamp", "")        # 获取时间戳
-                date_str = ts[:10]                      # 取日期部分（YYYY-MM-DD）
+                # 只统计 session:after 阶段的事件（表示一轮 LLM 调用完成）
+                if event.get("stage") != "session:after":
+                    continue
+                ts = event.get("ts", "")                 # 获取时间戳（ISO 格式）
+                # 解析 ISO 格式时间戳取日期部分
+                try:
+                    date_str = ts[:10]                   # YYYY-MM-DD
+                except:
+                    continue
+
                 if date_str in daily_stats:
-                    # 累加 token 数
-                    daily_stats[date_str]["total_tokens"] += event.get("total_tokens", 0)
-                    # 请求数 +1
+                    # Upgrade45C：使用真实的 total_tokens（如果存在），否则用估算值
+                    total_tokens = event.get("total_tokens", 0) or event.get("token_estimate", 0)
+                    daily_stats[date_str]["total_tokens"] += total_tokens
                     daily_stats[date_str]["requests"] += 1
             except Exception:
                 pass  # 解析失败的行跳过，不影响整体统计

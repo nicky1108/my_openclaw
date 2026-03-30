@@ -8,6 +8,11 @@
 #       params:               # 可选，渠道特定参数，由各渠道的 from_config() 解析
 #         key: value
 #
+# 群聊配置（Step 62 新增）：
+#       is_group_chat: true/false   # 是否为群聊渠道，默认 false
+#       require_mention: true/false  # 群聊是否需要 @机器人 才响应，默认 false
+#       bot_name: "机器人名字"        # 机器人在群里的名字，默认 "助手"
+#
 # 新增渠道：在 channels 列表下新增一项，按对应渠道的 params 格式填写即可。
 # 不需要改任何 Python 代码。
 #
@@ -15,7 +20,7 @@
 
 channels:
 
-  # 钉钉渠道（Stream 模式）
+  # 钉钉渠道（Stream 模式）- 私聊
   # 如何获取 client_id 和 client_secret：
   #   1. 访问 https://open.dingtalk.com/ 创建企业内部应用
   #   2. 添加「机器人」能力，消息接收模式选「Stream 模式」
@@ -23,6 +28,7 @@ channels:
   - type: dingtalk
     name: 钉钉机器人
     enabled: true          # Upgrade16：已启用
+    # is_group_chat: false  # 私聊渠道，不需要群聊配置
     params:
       client_id: dingxjkq5tma4p38suw0                    # 钉钉应用的 AppKey
       client_secret: NMOvHrnGJlXjpNHNDWx5Z-jkr4DNoQCUIaxMR9_oOj---Aj0O2C7gyUtR8ER5y9g  # 钉钉应用的 AppSecret
@@ -33,6 +39,30 @@ channels:
     enabled: true           # 启用终端渠道进行测试
     params:
       welcome_message: "欢迎使用 OpenClaw AI Agent！"
+
+  # ── Step 62：群聊渠道示例 ───────────────────────────────────────────────
+  #
+  # 钉钉群聊渠道（需要 @机器人 才响应）
+  # - type: dingtalk
+  #   name: 工作群机器人
+  #   enabled: true
+  #   is_group_chat: true           # 标记为群聊渠道
+  #   require_mention: true          # 需要 @机器人 才响应（避免群消息太多干扰）
+  #   bot_name: "小助手"              # 机器人在群里的名字（用于 @ 检测）
+  #   params:
+  #     client_id: YOUR_CLIENT_ID
+  #     client_secret: YOUR_CLIENT_SECRET
+  #
+  # Telegram 群聊渠道
+  # - type: telegram
+  #   name: TG 群机器人
+  #   enabled: true
+  #   is_group_chat: true
+  #   require_mention: true
+  #   bot_name: "BotName"
+  #   params:
+  #     bot_token: YOUR_BOT_TOKEN
+  #
 
   # 以下是新增其他渠道的示例（注释掉，供参考）
   #

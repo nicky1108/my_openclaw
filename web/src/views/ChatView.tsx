@@ -18,18 +18,39 @@ interface ChatMessage {
 interface Props {
   sessionId: string;            // 当前会话 ID（用于 WebSocket 连接）
   onBack?: () => void;          // 返回按钮回调（可选，用于侧边栏导航返回）
+  // Upgrade45C：持久化状态 props
+  initialMessages?: ChatMessage[];  // 初始消息列表（从父组件恢复）
+  initialProcessing?: boolean;      // 初始处理状态
+  onMessagesChange?: (messages: ChatMessage[]) => void;  // 消息变化回调
+  onProcessingChange?: (processing: boolean) => void;    // 处理状态变化回调
 }
 
 // Chat 聊天视图主组件
-export default function ChatView({ sessionId, onBack }: Props) {
-  // 消息列表状态
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+export default function ChatView({
+  sessionId,
+  onBack,
+  initialMessages = [],
+  initialProcessing = false,
+  onMessagesChange,
+  onProcessingChange,
+}: Props) {
+  // 消息列表状态（使用 initialMessages 初始化）
+  const [messages, setMessages] = useState<ChatMessage[]>(initialMessages);
   // 输入框内容
   const [input, setInput] = useState("");
-  // 是否正在等待 Agent 回复
-  const [processing, setProcessing] = useState(false);
+  // 是否正在等待 Agent 回复（使用 initialProcessing 初始化）
+  const [processing, setProcessing] = useState(initialProcessing);
   // WebSocket 连接状态
   const [connected, setConnected] = useState(false);
+
+  // Upgrade45C：当状态变化时同步到父组件
+  useEffect(() => {
+    onMessagesChange?.(messages);
+  }, [messages, onMessagesChange]);
+
+  useEffect(() => {
+    onProcessingChange?.(processing);
+  }, [processing, onProcessingChange]);
 
   // WebSocket 引用（useRef 避免重渲染时丢失连接）
   const wsRef = useRef<WebSocket | null>(null);
@@ -53,6 +74,7 @@ export default function ChatView({ sessionId, onBack }: Props) {
     ws.onmessage = (event) => {
       // 收到服务端推送的消息
       const frame = JSON.parse(event.data);                         // 解析 JSON 帧
+      console.log("[WebSocket] 收到消息:", frame);                  // Upgrade45C：调试日志
       handleFrame(frame);                                           // 分发处理
     };
 
@@ -62,7 +84,7 @@ export default function ChatView({ sessionId, onBack }: Props) {
     };
   }, [sessionId]);  // sessionId 变化时重新连接
 
-  // 加载历史消息
+  // 加载历史消息（Upgrade45C：每次挂载都加载，同步可能错过的 Agent 回复）
   useEffect(() => {
     async function loadHistory() {
       try {
@@ -73,7 +95,24 @@ export default function ChatView({ sessionId, onBack }: Props) {
             role: msg.role as ChatMessage["role"],
             content: msg.content,
           }));
-          setMessages(historyMessages);
+
+          // Upgrade45C：合并策略 - 使用历史消息作为基础，保留本地状态
+          // 如果历史消息比本地多（Agent 在离线期间回复了），更新消息列表
+          // 如果历史消息最后一条是 assistant，说明 Agent 已完成，重置 processing 状态
+          setMessages((prevMessages) => {
+            // 如果历史消息数量大于本地，使用历史消息（同步离线期间的更新）
+            if (historyMessages.length > prevMessages.length) {
+              console.log("[ChatView] 同步历史消息:", historyMessages.length, "条");
+              return historyMessages;
+            }
+            return prevMessages;
+          });
+
+          // Upgrade45C：检查最后一条消息，如果 Agent 已回复，重置 processing 状态
+          const lastMessage = historyMessages[historyMessages.length - 1];
+          if (lastMessage && lastMessage.role === "assistant") {
+            setProcessing(false);
+          }
         }
       } catch (err) {
         console.error("加载历史消息失败:", err);
@@ -95,8 +134,10 @@ export default function ChatView({ sessionId, onBack }: Props) {
       const eventType = frame.event_type as string;                 // 提取事件类型
 
       if (eventType === "connected") {
-        // 连接成功事件：添加系统消息
-        addMessage("system", (data.message as string) || "已连接到 Agent");
+        // Upgrade45C：连接成功事件不再添加到持久化消息列表
+        // 只更新连接状态，避免切换导航后显示多条"已连接到 Agent"
+        // 连接状态由 connected state 管理，不在消息列表中显示
+        return;
       } else if (eventType === "agent.thinking") {
         // Agent 开始思考：标记处理中
         setProcessing(true);
@@ -158,11 +199,11 @@ export default function ChatView({ sessionId, onBack }: Props) {
     setProcessing(true);                                            // 标记处理中
   }
 
-  // 键盘事件：Enter 发送，Shift+Enter 换行
+  // 键盘事件：Ctrl+Enter 发送，Enter 换行
   function handleKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();                                           // 阻止默认换行
-      sendMessage();                                                // 发送消息
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      sendMessage();
     }
   }
 
@@ -232,7 +273,7 @@ export default function ChatView({ sessionId, onBack }: Props) {
           value={input}
           onChange={(e) => setInput(e.target.value)}                 // 同步输入内容到 state
           onKeyDown={handleKeyDown}                                  // 监听键盘事件
-          placeholder="输入消息，Enter 发送，Shift+Enter 换行"
+          placeholder="输入消息，Ctrl+Enter 发送"
           rows={1}
           disabled={!connected}                                      // 未连接时禁用输入
         />

@@ -24,6 +24,9 @@ logger = logging.getLogger(__name__)
 # ClawHub 下载 URL 模板（Skill slug → 下载地址）
 CLAWHUB_DOWNLOAD_URL = "https://clawhub.io/skills/{slug}/download"
 
+# GitHub 搜索 API（搜索包含 openclaw skill 的仓库）
+GITHUB_SEARCH_URL = "https://api.github.com/search/repositories"
+
 # 安全审查：禁止在脚本中出现的危险模式
 DANGEROUS_PATTERNS = [
     re.compile(r"rm\s+-rf"),           # rm -rf 危险删除
@@ -40,6 +43,55 @@ class SkillInstallError(Exception):
     pass
 
 
+async def search_skills(keyword: str) -> list[dict]:
+    """
+    在 GitHub 上搜索 openclaw skill。
+    搜索包含 "openclaw-skill" topic 或名称含关键词的仓库。
+
+    返回：
+      [ { "name": str, "description": str, "url": str, "zip_url": str, "stars": int } ]
+    """
+    import httpx
+
+    query = f"{keyword} openclaw-skill in:name,description,topics"
+    params = {
+        "q": query,
+        "sort": "stars",
+        "order": "desc",
+        "per_page": 10,
+    }
+
+    results = []
+    try:
+        # 使用独立 transport 绕过系统代理直连 GitHub（代理可能导致 SSL 握手失败）
+        transport = httpx.AsyncHTTPTransport(proxy=None)
+        async with httpx.AsyncClient(timeout=15, transport=transport) as client:
+            resp = await client.get(
+                GITHUB_SEARCH_URL,
+                params=params,
+                headers={"Accept": "application/vnd.github+json"},
+            )
+            if resp.status_code != 200:
+                logger.warning(f"[SkillSearch] GitHub API 返回 {resp.status_code}")
+                return []
+
+            data = resp.json()
+            for item in data.get("items", []):
+                default_branch = item.get("default_branch", "main")
+                results.append({
+                    "name":        item.get("name", ""),
+                    "description": item.get("description") or "",
+                    "url":         item.get("html_url", ""),
+                    "zip_url":     f"{item['html_url']}/archive/refs/heads/{default_branch}.zip",
+                    "stars":       item.get("stargazers_count", 0),
+                    "owner":       item.get("owner", {}).get("login", ""),
+                })
+    except Exception as e:
+        logger.warning(f"[SkillSearch] 搜索失败: {e}")
+
+    return results
+
+
 async def install_skill(
     source: str,
     skills_dir: str,
@@ -51,6 +103,7 @@ async def install_skill(
 
     参数：
       source      - ClawHub slug / GitHub URL / 本地 zip 路径
+                   支持 GitHub 子目录 URL（如 github.com/xxx/repo/tree/main/skills/xxx）
       skills_dir  - 安装目标目录（通常是 config.skills_dirs[0]）
       config      - 全局配置（用于安全审查白名单）
       on_installed - 安装完成回调（传入 skill_name，触发热重载）
@@ -58,14 +111,29 @@ async def install_skill(
     返回：安装成功消息字符串
     抛出：SkillInstallError（安全审查失败或安装错误）
     """
+    # 解析 source，提取实际下载 URL 和可选的子路径
+    download_url = source
+    subpath = None
+
+    # 检测 GitHub tree/blob URL（包含子目录路径）
+    # 格式：https://github.com/{owner}/{repo}/tree/{branch}/{path...}
+    gh_tree_match = re.match(
+        r"https://github\.com/([^/]+)/([^/]+)/(?:tree|blob)/([^/]+)/(.+)$",
+        source
+    )
+    if gh_tree_match:
+        owner, repo, branch, subpath = gh_tree_match.groups()
+        download_url = f"https://github.com/{owner}/{repo}/archive/refs/heads/{branch}.zip"
+        logger.info(f"[SkillInstaller] 检测到 GitHub 子目录 URL，子路径: {subpath}")
+
     # 第一步：确定来源类型，获取 zip 文件路径
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_zip = Path(tmpdir) / "skill.zip"
 
-        if source.startswith("http://") or source.startswith("https://"):
+        if download_url.startswith("http://") or download_url.startswith("https://"):
             # GitHub URL 或其他 HTTP 来源：直接下载 zip
-            logger.info(f"[SkillInstaller] 从 URL 下载: {source}")
-            await _download_zip(source, tmp_zip)
+            logger.info(f"[SkillInstaller] 从 URL 下载: {download_url}")
+            await _download_zip(download_url, tmp_zip)
 
         elif Path(source).exists() and source.endswith(".zip"):
             # 本地 zip 路径：直接复制到临时目录
@@ -84,14 +152,19 @@ async def install_skill(
         with zipfile.ZipFile(tmp_zip, "r") as zf:
             zf.extractall(extract_dir)
 
-        # 找到解压后的 Skill 根目录（通常是 zip 内唯一的子目录）
-        skill_dirs = [d for d in extract_dir.iterdir() if d.is_dir()]
-        if not skill_dirs:
-            # zip 内没有子目录，直接用解压目录
-            skill_root = extract_dir
+        # 找到解压后的 Skill 根目录
+        if subpath:
+            # 有子路径：在 zip 根目录下的第一个子目录中查找
+            root_dirs = [d for d in extract_dir.iterdir() if d.is_dir()]
+            if root_dirs:
+                skill_root = root_dirs[0] / subpath
+            else:
+                skill_root = extract_dir / subpath
+            if not skill_root.exists():
+                raise SkillInstallError(f"子路径不存在: {subpath}")
         else:
-            # 取第一个子目录作为 Skill 根目录
-            skill_root = skill_dirs[0]
+            # 无子路径：查找包含 SKILL.md 的目录
+            skill_root = _find_skill_root(extract_dir)
 
         # 第三步：安全审查（读取 SKILL.md + 扫描脚本文件）
         skill_name = _security_audit(skill_root, config)
@@ -118,6 +191,27 @@ async def install_skill(
             logger.warning(f"[SkillInstaller] 热重载失败: {e}")
 
     return f"Skill '{skill_name}' 安装成功（路径: {target_dir}）"
+
+
+def _find_skill_root(extract_dir: Path) -> Path:
+    """
+    在解压目录中查找 Skill 根目录（包含 SKILL.md 的目录）。
+    优先查找顶层，找不到则递归查找子目录。
+    """
+    # 先检查解压目录本身是否包含 SKILL.md
+    if (extract_dir / "SKILL.md").exists():
+        return extract_dir
+
+    # 检查顶层子目录
+    for d in extract_dir.iterdir():
+        if d.is_dir() and (d / "SKILL.md").exists():
+            return d
+
+    # 递归查找（支持仓库 zip 内嵌套结构）
+    for skill_md in extract_dir.rglob("SKILL.md"):
+        return skill_md.parent
+
+    raise SkillInstallError("未找到 SKILL.md 文件，无法识别 Skill 目录")
 
 
 def _security_audit(skill_root: Path, config: dict) -> str:
@@ -190,7 +284,9 @@ async def _download_zip(url: str, save_path: Path):
     # 延迟导入 httpx，避免无 httpx 时启动报错
     import httpx
 
-    async with httpx.AsyncClient(timeout=30) as client:
+    # 使用独立 transport 绕过系统代理直连 GitHub（代理可能导致 SSL 握手失败）
+    transport = httpx.AsyncHTTPTransport(proxy=None)
+    async with httpx.AsyncClient(timeout=60, transport=transport) as client:
         resp = await client.get(url, follow_redirects=True)
         if resp.status_code != 200:
             raise SkillInstallError(f"下载失败: HTTP {resp.status_code}，URL={url}")

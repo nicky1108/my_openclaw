@@ -6,12 +6,17 @@ heartbeat.py — Heartbeat 心跳任务模块
   LLM 完成后输出 HEARTBEAT_OK 静默标记，Gateway 不向用户推送。
   独立 LLM 调用，不写入任何会话历史。
   参考 openclaw src/auto-reply/heartbeat.ts
+
+Step 69 新增：
+  - 支持 channel_id 参数，执行心跳前检查渠道活跃状态
+  - 渠道超过 idle_threshold_hours 未活跃时，跳过本次心跳
 """
 
 import asyncio          # 异步事件循环，用于后台循环和非阻塞 sleep
 import logging          # 标准日志模块，记录心跳状态
 from pathlib import Path  # 路径对象，比 os.path 更方便
 from typing import Optional  # 类型注解：可空类型
+from datetime import datetime, timezone   # Step 69：用于计算渠道空闲时间
 
 logger = logging.getLogger(__name__)  # 当前模块的 logger
 
@@ -30,16 +35,30 @@ class HeartbeatTask:
     Heartbeat 心跳任务：后台循环定期触发独立 LLM 调用。
     完成后 LLM 输出 HEARTBEAT_OK，不向用户发送任何消息。
     独立会话，不污染主对话历史。
+    
+    Step 69 增强：
+    - 支持 channel_id 参数，执行心跳前检查渠道活跃状态
+    - 渠道超过 idle_threshold_hours 未活跃时，跳过本次心跳
     """
 
-    def __init__(self, llm_client, tool_registry, interval: int = DEFAULT_INTERVAL):
+    def __init__(
+        self,
+        llm_client,
+        tool_registry,
+        interval: int = DEFAULT_INTERVAL,
+        channel_id: Optional[str] = None,    # Step 69：目标渠道 ID（用于活跃检查）
+        idle_threshold_hours: int = 24,       # Step 69：空闲阈值（小时）
+    ):
         # LLM 客户端（项目中的 LLMClient 实例），用于独立发起 LLM 调用
         self.llm = llm_client
         # 工具注册表（ToolRegistry 实例），心跳任务也可以调用工具
-        # 在 main.py 中传入 registry，在 server.py / gateway 中也可注入
         self.tool_registry = tool_registry
         # 心跳间隔（秒），从 config.json 注入，控制触发频率
         self.interval = interval
+        # Step 69：绑定的渠道 ID，None 表示不检查活跃状态
+        self.channel_id = channel_id
+        # Step 69：渠道空闲超过此小时数时跳过心跳
+        self.idle_threshold_hours = idle_threshold_hours
         # 后台异步任务句柄，stop() 时用于取消
         self._task: Optional[asyncio.Task] = None
         # 运行标志，防止重复启动
@@ -86,10 +105,38 @@ class HeartbeatTask:
     async def _run_once(self):
         """
         执行一次心跳：
-          1. 读取 HEARTBEAT.md
-          2. 内容非空则调用 LLM
-          3. 验证 LLM 输出是否为 HEARTBEAT_OK
+          1. Step 69 新增：检查渠道活跃状态，超过阈值时跳过
+          2. 读取 HEARTBEAT.md
+          3. 内容非空则调用 LLM
+          4. 验证 LLM 输出是否为 HEARTBEAT_OK
         """
+        # ── Step 69 新增：检查渠道活跃状态 ───────────────────────────────────────
+        # 如果设置了 channel_id，检查渠道是否在活跃阈值内
+        if self.channel_id:
+            try:
+                from infra.channel_activity import get_last_activity  # 延迟导入，避免循环依赖
+                last_activity = get_last_activity(self.channel_id)
+                if last_activity:
+                    # 计算距上次活跃的小时数
+                    hours_since = (
+                        datetime.now(timezone.utc) - last_activity
+                    ).total_seconds() / 3600
+                    
+                    if hours_since > self.idle_threshold_hours:
+                        # 渠道已超过阈值时间未活跃，跳过本次心跳（避免向无人的渠道发消息）
+                        logger.info(
+                            f"[Heartbeat] {self.channel_id} 已 {hours_since:.1f} 小时未活跃"
+                            f"（阈值 {self.idle_threshold_hours}h），跳过本次心跳"
+                        )
+                        return  # 跳过，不执行 LLM 调用
+                    else:
+                        logger.debug(
+                            f"[Heartbeat] {self.channel_id} 活跃 {hours_since:.1f}h 前，正常执行"
+                        )
+            except Exception as e:
+                # 活跃检查失败不应阻止心跳（降级处理：继续执行心跳）
+                logger.warning(f"[Heartbeat] 活跃状态检查失败，继续执行: {e}")
+
         # 检查 HEARTBEAT.md 是否存在，不存在时静默跳过（文件可选）
         if not HEARTBEAT_FILE.exists():
             logger.debug("[Heartbeat] HEARTBEAT.md 不存在，跳过")

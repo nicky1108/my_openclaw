@@ -27,6 +27,15 @@ const NAV_ITEMS = [
   { id: "settings_channels", label: "渠道配置", emoji: "\u{1F4E1}" }, // 卫星天线图标
 ];
 
+// 消息类型定义（从 ChatView 提取，用于状态管理）
+interface ChatMessage {
+  role: "user" | "assistant" | "system" | "tool_call";
+  content: string;
+  toolName?: string;
+  toolArgs?: Record<string, unknown>;
+  toolResult?: string;
+}
+
 // 应用主组件
 export default function App() {
   // 当前激活的视图 id（默认聊天界面）
@@ -35,6 +44,11 @@ export default function App() {
   const [selectedSession, setSelectedSession] = useState<string | null>(crypto.randomUUID());
   // Upgrade45B：初始配置是否完成（null=检查中，false=需要向导，true=正常使用）
   const [setupComplete, setSetupComplete] = useState<boolean | null>(null);
+
+  // Upgrade45C：持久化对话状态，避免导航切换时丢失
+  // 每个 sessionId 对应的消息列表和处理状态
+  const [sessionMessages, setSessionMessages] = useState<Record<string, ChatMessage[]>>({});
+  const [sessionProcessing, setSessionProcessing] = useState<Record<string, boolean>>({});
 
   // Upgrade45B：启动时检查配置是否完整
   useEffect(() => {
@@ -71,6 +85,11 @@ export default function App() {
         <ChatView
           sessionId={selectedSession}
           onBack={() => setActiveView("overview")}           // 返回概览页面
+          // Upgrade45C：传递持久化状态和更新函数
+          initialMessages={sessionMessages[selectedSession] || []}
+          initialProcessing={sessionProcessing[selectedSession] || false}
+          onMessagesChange={(msgs) => setSessionMessages(prev => ({ ...prev, [selectedSession]: msgs }))}
+          onProcessingChange={(processing) => setSessionProcessing(prev => ({ ...prev, [selectedSession]: processing }))}
         />
       );
     }
@@ -105,6 +124,11 @@ export default function App() {
           <ChatView
             sessionId={selectedSession}
             onBack={() => setActiveView("overview")}
+            // Upgrade45C：传递持久化状态和更新函数
+            initialMessages={sessionMessages[selectedSession] || []}
+            initialProcessing={sessionProcessing[selectedSession] || false}
+            onMessagesChange={(msgs) => setSessionMessages(prev => ({ ...prev, [selectedSession]: msgs }))}
+            onProcessingChange={(processing) => setSessionProcessing(prev => ({ ...prev, [selectedSession]: processing }))}
           />
         ) : (
           <OverviewDashboard />

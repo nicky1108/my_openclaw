@@ -3,6 +3,7 @@ agent.py — Agent 核心执行循环
 Step 10：Agent 不再持有 messages 列表，改为接受外部传入的 messages（由 Session 管理）
          新增 run() 方法，作为单轮处理接口；保留 chat() 作为独立命令行兼容接口
 Step 16：新增 _clean_thinking_tags() 函数，过滤 LLM 的思考过程标签（如 MiniMax 的 ∝...∏）
+Step 65：集成 Context Window Guard，防止对话历史撑爆 token 上限
 Upgrade 01：run() 改为 async def，工具调用使用 asyncio.gather() 并发执行
 Upgrade 02：
   1. LLM 调用改为 async，支持原生 function calling（传入 tools 参数）
@@ -35,6 +36,7 @@ from core.compactor import compact_messages, needs_compaction  # Upgrade10 新�
 from core.config_loader import load_config   # Upgrade18 新增：从 config.json 读取并发度配置
 from core.queue_manager import queue_manager  # Upgrade23 新增：消息队列管理器
 from core.hooks import hook_registry, HookEvent, HookContext  # Upgrade25：Hooks 事件体系
+from agents.context_window_guard import ContextWindowGuard  # Step 65 新增：Context Window 保护
 
 # 模块级 logger，用于记录工具并发执行的开始/完成日志
 # 为什么用模块级：多个 Agent 实例共享同一 logger，避免每次创建实例都新建 logger
@@ -151,6 +153,19 @@ class Agent:
         )
 
         _logger.info("[agent] Context Engine 注册完成")
+
+        # ── Step 65 新增：Context Window Guard 初始化 ─────────────────────────────
+        # 三级保护：80% 警告 / 95% Compaction / 99% 截断
+        # 从配置读取阈值，不存在时使用默认值
+        _guard_cfg = _cfg.get("context_window_guard", {})  # 读取 guard 配置块
+        self._context_guard = ContextWindowGuard(
+            model=_cfg.get("llm", {}).get("primary", {}).get("model", "default"),  # 模型名
+            warn_threshold=_guard_cfg.get("warn_threshold", 0.80),    # 警告阈值
+            compact_threshold=_guard_cfg.get("compact_threshold", 0.95),  # Compaction 阈值
+            truncate_threshold=_guard_cfg.get("truncate_threshold", 0.99),  # 截断阈值
+        )
+        # 如果配置中禁用了 guard，设置标志
+        self._context_guard_enabled = _guard_cfg.get("enabled", True)  # 默认启用
 
         # ── Upgrade41 新增：向 Agent 注册中心注册自己 ─────────────────────────────
         # 让 agents_list 工具能查询到此 Agent 的存在
@@ -366,6 +381,51 @@ class Agent:
             f"[agent] Context Engine '{_engine_id}' 组装完成: "
             f"{len(messages)} 条历史 → {len(current_messages)} 条上下文"
         )
+
+        # ── Step 65 新增：Context Window Guard 检查 ─────────────────────────────
+        # 在调用 LLM 前检查 token 用量，防止对话历史撑爆上下文窗口
+        if self._context_guard_enabled:
+            guard_result = self._context_guard.check(current_messages)
+
+            # 根据检查结果采取行动
+            if guard_result.action == "compact":
+                # 触发 Compaction（压缩对话历史）
+                _logger.warning(f"[ContextGuard] {guard_result.ratio:.0%} 已用，触发 Compaction")
+                try:
+                    # 尝试使用已有的 compaction 功能压缩
+                    if needs_compaction(current_messages):
+                        current_messages = compact_messages(current_messages)
+                        _logger.info("[ContextGuard] Compaction 完成")
+                except Exception as e:
+                    _logger.error(f"[ContextGuard] Compaction 失败: {e}，降级为截断")
+                    current_messages = guard_result.messages  # 使用截断的消息
+
+            elif guard_result.action == "truncate":
+                # 紧急截断
+                _logger.error(f"[ContextGuard] {guard_result.ratio:.0%} 已用，执行紧急截断")
+                current_messages = guard_result.messages
+
+            # 如果有警告，注入到最后一条 user 消息
+            if guard_result.warning:
+                # 找到最后一条 user 消息，追加警告提示
+                for i in range(len(current_messages) - 1, -1, -1):
+                    if current_messages[i].get("role") == "user":
+                        # 复制消息避免修改原始引用
+                        current_messages[i] = current_messages[i].copy()
+                        content = current_messages[i].get("content", "")
+                        if isinstance(content, str):
+                            current_messages[i]["content"] = (
+                                content + f"\n\n[系统提示] {guard_result.warning}"
+                            )
+                        break
+
+            # 记录 token 使用情况
+            if guard_result.action != "ok":
+                _logger.info(
+                    f"[ContextGuard] token 使用: {guard_result.current_tokens:,}/{guard_result.max_tokens:,} "
+                    f"({guard_result.ratio:.0%}), action={guard_result.action}"
+                )
+        # ── Context Window Guard 检查结束 ───────────────────────────────────────
 
         # 构建 OpenAI function calling 格式的 tools 参数
         # 从注册表获取所有工具定义，由 PromptBuilder 转换为 API 格式

@@ -45,6 +45,10 @@ class ChannelAdapter(ABC):
         self._on_message: Optional[Callable] = None            # 收到消息后的回调（由 Gateway 提供）
         self._channel_prompt: str = ""                         # 该渠道专属的 System Prompt 片段
         self._reconnect_count: int = 0                         # 累计重连次数（只增不减，供监控用）
+        # ── Step 62：群聊相关配置 ────────────────────────────────────────────────
+        self._is_group_chat: bool = False                      # 是否为群聊渠道
+        self._require_mention: bool = False                    # 群聊是否需要 @机器人 才响应
+        self._bot_name: str = "助手"                            # 机器人在群里的名字
 
     # -- 状态机接口 ---------------------------------------------------------------
 
@@ -73,6 +77,38 @@ class ChannelAdapter(ABC):
     def get_channel_prompt(self) -> str:
         """获取渠道专属 System Prompt 片段（空字符串表示没有特殊说明）。"""
         return self._channel_prompt        # 返回已设置的提示词
+
+    # -- Step 62：群聊相关接口 ─────────────────────────────────────────────────────
+
+    def set_group_chat_config(
+        self,
+        is_group_chat: bool = False,
+        require_mention: bool = False,
+        bot_name: str = "助手"
+    ) -> None:
+        """
+        设置群聊相关配置。
+        
+        参数：
+            is_group_chat: 是否为群聊渠道
+            require_mention: 群聊是否需要 @机器人 才响应
+            bot_name: 机器人在群里的名字（用于 @ 检测）
+        """
+        self._is_group_chat = is_group_chat      # 保存群聊标记
+        self._require_mention = require_mention  # 保存 @ 检测要求
+        self._bot_name = bot_name                # 保存机器人名字
+
+    def is_group_chat(self) -> bool:
+        """获取是否为群聊渠道。"""
+        return self._is_group_chat               # 返回群聊标记
+
+    def require_mention(self) -> bool:
+        """获取群聊是否需要 @机器人 才响应。"""
+        return self._require_mention             # 返回 @ 检测要求
+
+    def get_bot_name(self) -> str:
+        """获取机器人在群里的名字。"""
+        return self._bot_name                    # 返回机器人名字
 
     # -- 抽象接口（子类必须实现）---------------------------------------------------
 

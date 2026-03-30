@@ -46,6 +46,8 @@ async def generate_topic(
         "请生成一个简短的话题标题："
     )
 
+    logger.info(f"[Topic] 开始生成话题，用户消息长度: {len(user_message)}, 助手回复长度: {len(assistant_reply)}")
+
     try:
         # 构造消息列表：system prompt 放第一条，user 内容放第二条
         # LLMClient.chat() 不支持 system_prompt 参数，需要通过 messages 传入
@@ -56,6 +58,7 @@ async def generate_topic(
 
         # 独立 LLM 调用，不传 tools，不传 session_id，不影响任何会话历史
         response = await llm_client.chat(messages=messages)
+        logger.info(f"[Topic] LLM 响应: {response}")
 
         # 从响应中提取文本内容
         # chat() 返回 dict: {"role": "assistant", "content": "...", ...}
@@ -63,7 +66,9 @@ async def generate_topic(
 
         if topic:
             # 截断超长标题，保证不超过 MAX_TOPIC_LENGTH
-            return topic[:MAX_TOPIC_LENGTH]
+            result = topic[:MAX_TOPIC_LENGTH]
+            logger.info(f"[Topic] 生成成功: {result}")
+            return result
 
         # LLM 返回空内容，记录警告
         logger.warning("[Topic] LLM 返回空标题")

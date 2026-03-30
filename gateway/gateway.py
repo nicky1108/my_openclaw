@@ -5,6 +5,8 @@ Upgrade 02：新增 stream_message() 方法，支持流式推送（逐 token 通
 Upgrade 03：新增启动恢复功能，服务启动时从磁盘恢复历史 Session
 Upgrade 06：接入新协议帧 + 审批等待机制
 Upgrade 08：新增独立渠道消息路由 handle_channel_message() + 渠道专属 System Prompt
+Step 66：新增 Human Delay 模拟打字延迟 + Image Sanitization 图片安全清洗
+Step 71：新增 Session Lock，防止同一 Session 被并发处理
 
 职责：
   1. 接收来自各渠道的消息（WebSocket、HTTP，钉钉等外部渠道）
@@ -14,6 +16,8 @@ Upgrade 08：新增独立渠道消息路由 handle_channel_message() + 渠道专
   5. Upgrade03：服务启动时调用 session_manager.initialize() 恢复历史 Session
   6. Upgrade06：接入新协议帧（ReqFrame/ResFrame/EventFrame），实现审批等待机制
   7. Upgrade08：渠道消息走独立路由路径，注入渠道专属 System Prompt
+  8. Step 66：发送回复前应用 Human Delay 模拟打字延迟
+  9. Step 66：入站图片清洗（格式转换 + 大小压缩 + Prompt Injection 检测）
 """
 
 import asyncio               # Python 异步并发库，用于 asyncio.Lock 和 asyncio.Future
@@ -32,7 +36,19 @@ from core.hooks import hook_registry, HookEvent, HookContext  # Upgrade25：Hook
 from core.identity import resolve_response_prefix             # Upgrade30：回复前缀解析（身份系统）
 from core.dedup import MessageDedup                           # Upgrade34：入站消息去重器
 from core.debounce import DebounceManager                      # Upgrade35：入站消息防抖器
+from agents.human_delay import HumanDelayConfig, apply_delay   # Step 66：Human Delay 模拟打字延迟
+from agents.image_sanitization import sanitize_image           # Step 66：图片安全清洗
 from agent import Agent                          # Agent 核心执行循环（Step 06）
+
+# -- Step 69 新增：Link 理解 + Channel 活跃追踪 -------------------------------
+from tools.link_understanding import enrich_message_links      # Step 69：链接元数据提取
+from infra.channel_activity import update_activity              # Step 69：渠道活跃追踪
+
+# -- Step 71 新增：Session Lock（防止同一 Session 被并发处理）------------------
+from infra import session_lock                                  # Step 71：Session 级互斥锁
+
+# -- Step 72 新增：多 Agent 路由 -----------------------------------------------
+from routing.router import build_router                        # Step 72：路由器工厂函数
 
 # -- 渠道相关 import（Step 15 新增，Upgrade 08 更新）--------------------------
 from channels.base import ChannelAdapter                      # 渠道适配器基类
@@ -170,6 +186,20 @@ class Gateway:
         # 从配置读取静默标记，默认 "NO_REPLY"，可自定义（如 "SILENT"）
         # 当 LLM 输出此标记时，Gateway 不向渠道发送任何消息
         self.no_reply_token = self._config.get("no_reply_token", "NO_REPLY")
+
+        # ── Step 66 新增：Human Delay 配置 ────────────────────────────────────────
+        # 从配置读取打字延迟参数，用于发送回复前模拟打字延迟
+        self._human_delay_cfg = HumanDelayConfig.from_config(self._config)
+
+        # ── Step 71 新增：Session Lock 等待队列 ──────────────────────────────────
+        # 当某个 session 正在处理消息时，后续消息加入此队列等待
+        # 处理完成后自动取出队列中的下一条消息继续处理
+        self._session_waiting: dict[str, list] = {}       # session_key → 排队的消息列表
+
+        # ── Step 72 新增：多 Agent 路由器 ─────────────────────────────────────────
+        # 根据 config.routing 配置构建路由器（enabled=false 时为 None）
+        # 路由器在 __init__ 时构建，避免每条消息重复解析配置
+        self._router = build_router(self._config)          # None 或 KeywordRouter/LLMRouter 实例
 
         # Upgrade37 新增：Typing 状态管理器
         # 从配置读取 typing 设置
@@ -433,6 +463,19 @@ class Gateway:
             )
             await hook_registry.emit(HookEvent.MESSAGE_SENT, sent_ctx)  # 不检查 cancelled，消息已发不可撤回
 
+            # Upgrade45C：WebSocket 渠道也需要生成话题标题
+            # 条件：首轮对话（只有 system + user + assistant 3条消息）+ topic 功能启用
+            topic_enabled = self._config.get("topic", {}).get("enabled", True)
+            is_first_turn = len(session.messages) == 3  # system + user + assistant = 3条
+            if is_first_turn and topic_enabled:
+                asyncio.create_task(
+                    self._update_session_topic(
+                        session_key=session_id,
+                        user_message=message,
+                        assistant_reply=reply,
+                    )
+                )
+
         except Exception as e:
             # Agent 执行出错：推送错误事件，不让前端无声无息地等待
             error_event = EventFrame(
@@ -548,6 +591,7 @@ class Gateway:
         source: str = "http",  # 消息来源标识，仅用于调试日志
         token: str | None = None,        # Upgrade05：认证 Token（HTTP 方式传入）
         client_host: str = "127.0.0.1",  # Upgrade05：客户端 IP，用于认证判断
+        group_context: str = "",         # Step 62：群聊上下文（注入 System Prompt）
     ) -> str:
         """
         接收用户消息，交给对应 Session 的 Agent 处理，返回最终回复。
@@ -585,6 +629,11 @@ class Gateway:
             # 为什么在 add_user_message 之前？→ 注入的是 system 消息（messages[0]），
             # 与追加用户消息（append messages[-1]）不冲突，顺序不影响结果
             self.session_manager.inject_relevant_memory(session, user_input)  # Upgrade04：相关性记忆注入
+
+            # ── Step 62 新增：群聊上下文注入 ───────────────────────────────────────
+            # 如果有群聊背景，注入到 System Prompt 开头（让 LLM 理解群聊背景）
+            if group_context:
+                self.session_manager.inject_group_context(session, group_context)
 
             # 把用户消息追加到 Session 历史（同时更新 Session 的 last_active_at）
             session.add_user_message(user_input)
@@ -660,6 +709,10 @@ class Gateway:
             # Upgrade30：解析 WebSocket 渠道回复前缀，与 _run_agent 保持一致
             ws_prefix = resolve_response_prefix(config=self._config, channel="websocket")
             reply_with_prefix = f"{ws_prefix} {reply}" if ws_prefix else reply  # 有前缀则拼接
+
+            # ── Step 66 新增：Human Delay（WebSocket 渠道发送前延迟）──────────────
+            # 让 AI 回复不是瞬间出现，更自然
+            await apply_delay(reply, self._human_delay_cfg)
 
             # 向所有订阅者广播 Agent 的最终回复（已含可选前缀）
             await self._broadcast(session_id, {
@@ -1032,6 +1085,7 @@ class Gateway:
         Upgrade35 新增：防抖结束后，分发合并后的消息给 Agent。
         这是 DebounceManager 的回调函数，窗口期结束后被调用。
         Upgrade38 新增：首轮对话完成后，异步生成话题标题。
+        Step 71 新增：Session Lock 防止同一 Session 被并发处理。
         """
         # 从消息中提取必要字段
         channel_id = message.get("channel_id", "")
@@ -1039,6 +1093,53 @@ class Gateway:
         text = message.get("text", "")
         # 渠道会话 key：channel_id + user_id
         session_key = f"{channel_id}:{user_id}"
+
+        # ── Step 71 新增：Session Lock 获取锁 ─────────────────────────────────────
+        # 同一 session_key 同时只允许一个消息在处理
+        # 如果锁被占用，消息加入等待队列，处理完后自动调度
+        if not session_lock.acquire(session_key):
+            # 锁被占用：当前 session 正在处理另一条消息
+            logger.info(
+                f"[SessionLock] {session_key[:24]} 正在处理中，消息加入队列"
+            )
+            # 加入等待队列（按 session_key 分组）
+            if session_key not in self._session_waiting:
+                self._session_waiting[session_key] = []  # 首次排队，初始化空列表
+            self._session_waiting[session_key].append(message)  # 消息入队
+            return  # 不继续处理，等锁释放后由 _dispatch_next_waiting 调度
+
+        # 成功获取锁，执行实际的消息处理逻辑
+        try:
+            await self._process_debounced_message(message, channel_id, user_id, text, session_key)
+        finally:
+            # ── Step 71：释放锁并检查等待队列 ─────────────────────────────────────
+            session_lock.release(session_key)  # 无论成功失败都释放锁
+
+            # 检查此 session 是否有排队的消息，有则调度下一条
+            if session_key in self._session_waiting and self._session_waiting[session_key]:
+                # 取出队列中的第一条消息（FIFO 顺序）
+                next_msg = self._session_waiting[session_key].pop(0)
+                # 队列清空后删除 key，防止内存泄漏
+                if not self._session_waiting[session_key]:
+                    del self._session_waiting[session_key]
+                # 用 create_task 异步调度，不阻塞当前 finally 块
+                asyncio.create_task(self._dispatch_debounced_message(next_msg))
+
+    async def _process_debounced_message(
+        self,
+        message: dict,
+        channel_id: str,
+        user_id: str,
+        text: str,
+        session_key: str,
+    ) -> None:
+        """
+        Step 71 重构：从 _dispatch_debounced_message 中提取的实际处理逻辑。
+        
+        与原 _dispatch_debounced_message 的区别：
+        - 锁的获取/释放/队列调度在外层 _dispatch_debounced_message 中处理
+        - 此方法只负责业务逻辑：查 Adapter、调 Agent、发回复、生话题
+        """
 
         # 获取该渠道的专属 System Prompt（空字符串表示不追加）
         channel_prompt = _CHANNEL_PROMPTS.get(channel_id, "")
@@ -1067,7 +1168,47 @@ class Gateway:
                     send_typing_fn=lambda: adapter.send_typing(user_id),
                 )
 
-            # 调用 Agent 处理（注入渠道 prompt）
+            # ── Step 72 新增：多 Agent 路由 ──────────────────────────────────────
+            # 根据路由结果决定额外注入哪个 Agent 的 system_prompt 和模型配置
+            routing_cfg = self._config.get("routing", {})  # 读取 routing 配置块
+
+            if self._router and routing_cfg.get("enabled", False):
+                # 路由器已启用，根据消息内容选择最合适的 Agent
+                # KeywordRouter.route 是同步的，LLMRouter.route 是异步的
+                # 用 isinstance 判断是否需要 await，保持两种路由器的统一调用方式
+                from routing.router import LLMRouter       # 延迟导入，避免循环依赖
+                if isinstance(self._router, LLMRouter):
+                    agent_id = await self._router.route(text)  # LLM 分类是异步操作
+                else:
+                    agent_id = self._router.route(text)        # 关键词匹配是同步操作
+
+                # 读取被路由到的 Agent 的配置
+                agent_cfg = routing_cfg.get("agents", {}).get(agent_id, {})
+
+                # Agent 可指定不同的模型（如 code-agent 用 claude-opus，writing-agent 用 sonnet）
+                # None 表示使用 Gateway 的默认模型
+                model_override = agent_cfg.get("model")                       # 模型覆盖（可 None）
+                # Agent 专属的额外 System Prompt（追加到渠道 prompt 之后）
+                agent_extra_prompt = agent_cfg.get("system_prompt_extra", "")  # 额外提示词
+
+                logger.info(
+                    f"[Router] → {agent_id}"
+                    f"（model: {model_override or 'default'}）"
+                )
+
+                # 合并渠道 prompt 和 Agent 专属 prompt（用双换行分隔，保持可读性）
+                if agent_extra_prompt:
+                    # channel_prompt 可能为空，不为空时用换行拼接
+                    channel_prompt = (
+                        f"{channel_prompt}\n\n{agent_extra_prompt}"
+                        if channel_prompt
+                        else agent_extra_prompt
+                    )
+            else:
+                # 路由未启用，不覆盖模型，只使用渠道 prompt
+                model_override = None  # 不覆盖模型，使用 _agent_runner 的默认模型
+
+            # 调用 Agent 处理（注入渠道 prompt + Agent 专属 prompt）
             reply = await self._agent_runner(
                 session_key=session_key,
                 user_message=text,
@@ -1124,12 +1265,16 @@ class Gateway:
         """
         from core.topic import generate_topic  # 延迟导入，避免循环依赖
 
+        logger.info(f"[Topic] 开始为 session_id={session_key} 生成话题")
+
         # 调用话题生成器，使用 Agent 的 LLM 客户端
         topic = await generate_topic(
             llm_client=self._agent.llm_client,
             user_message=user_message,
             assistant_reply=assistant_reply,
         )
+
+        logger.info(f"[Topic] 生成结果: {topic}")
 
         if topic:
             # 把生成的话题标题写入 session
@@ -1138,7 +1283,9 @@ class Gateway:
                 session.topic = topic  # 设置话题标题
                 # 持久化（让 Web UI 和重启后都能看到标题）
                 await self.session_manager.flush_session(session)
-                logger.info(f"[Topic] session_id={session_key} 话题：{topic}")
+                logger.info(f"[Topic] session_id={session_key} 话题已保存：{topic}")
+        else:
+            logger.warning(f"[Topic] session_id={session_key} 话题生成失败或为空")
 
     async def _agent_runner(
         self,
@@ -1223,6 +1370,8 @@ class Gateway:
         """
         处理来自渠道的入站消息（独立路由路径）。
         Upgrade35：新增去重 + 防抖流程。
+        Step 66：新增图片安全清洗。
+        Step 69：新增 Channel 活跃追踪 + Link 理解。
         与 WebSocket 消息走完全独立的路径：
           - 会话隔离：用 f"{channel_id}:{user_id}" 作为 session_key，与浏览器会话分开
           - 渠道专属 System Prompt：在 Agent 运行前注入渠道上下文
@@ -1236,6 +1385,73 @@ class Gateway:
         channel_id = message.channel_id            # 渠道标识（如 "dingtalk"）
         # 渠道会话 key：channel_id + user_id，保证钉钉 A 用户和浏览器 A 用户是不同会话
         session_key = f"{channel_id}:{message.user_id}"
+
+        # ── Step 69 新增：Channel 活跃追踪 ───────────────────────────────────────
+        # 每次收到消息立即记录活跃时间，后续 Heartbeat 据此决定是否跳过
+        try:
+            update_activity(channel_id)             # 更新该渠道的最后活跃时间到 SQLite
+            logger.debug(f"[Gateway] 更新渠道活跃记录: {channel_id}")
+        except Exception as e:
+            # 活跃追踪失败不应影响正常消息处理，仅记录警告
+            logger.warning(f"[Gateway] 更新渠道活跃记录失败: {e}")
+
+        # ── Step 69 新增：Link 理解（在图片清洗之前，处理文本 URL）───────────────
+        # 检测消息文本中的 URL，提取元数据并追加到消息末尾
+        link_cfg = self._config.get("link_understanding", {})
+        if link_cfg.get("enabled", True) and message.text:
+            try:
+                # 并发提取所有 URL 的 og/meta 元数据，超时不阻塞
+                enriched_text = await enrich_message_links(message.text, config=self._config)
+                if enriched_text != message.text:
+                    # 有新增摘要内容才替换，避免无谓的对象重建
+                    message = IncomingMessage(
+                        channel_id=message.channel_id,
+                        user_id=message.user_id,
+                        text=enriched_text,
+                        message_id=getattr(message, "message_id", None),
+                        bot_id=getattr(message, "bot_id", None),
+                        raw=getattr(message, "raw", None),
+                        attachments=getattr(message, "attachments", None),
+                    )
+                    logger.info(f"[Gateway] Link 理解：消息追加了链接摘要")
+            except Exception as e:
+                # Link 理解失败不应影响消息处理，仅记录警告
+                logger.warning(f"[Gateway] Link 理解失败: {e}")
+
+        # ── Step 66 新增：图片安全清洗 ───────────────────────────────────────────
+        # 如果入站消息包含附件（图片），进行安全清洗
+        attachments = getattr(message, "attachments", None) or []
+        if attachments:
+            sanitize_warnings = []                  # 收集所有清洗警告
+            processed_attachments = []              # 处理后的附件列表
+
+            for attachment in attachments:
+                att_type = attachment.get("type", "") if isinstance(attachment, dict) else ""
+
+                # 只对图片类型进行清洗
+                if att_type.startswith("image/") and "data" in attachment:
+                    result = sanitize_image(
+                        image_data=attachment["data"],
+                        mime_type=att_type,
+                    )
+                    # 用处理后的数据替换原始数据
+                    processed = {**attachment, "data": result.image_data, "type": result.mime_type}
+                    processed_attachments.append(processed)
+
+                    if result.warning:
+                        sanitize_warnings.append(result.warning)
+                        logger.warning(f"[ImageSanitize] {result.warning}")
+                else:
+                    # 非图片附件直接保留
+                    processed_attachments.append(attachment)
+
+            # 更新消息的附件（如果 IncomingMessage 支持修改）
+            if hasattr(message, "attachments"):
+                message.attachments = processed_attachments
+
+            # 把清洗警告附加到 raw 字段（后续构建 system prompt 时可注入）
+            if sanitize_warnings and hasattr(message, "raw") and isinstance(message.raw, dict):
+                message.raw["_image_warnings"] = sanitize_warnings
 
         # ── Upgrade34：入站消息去重检查 ─────────────────────────────────────────────
         # 提取去重所需的 4 个字段（使用 message 的属性）
@@ -1302,9 +1518,11 @@ class Gateway:
     async def _handle_channel_message(self, incoming: IncomingMessage) -> OutgoingMessage:
         """
         处理来自任意渠道的入站消息（统一入口）。
+        Step 62：新增群聊感知能力。
 
         这是所有渠道消息的汇聚点：
         - 根据 channel_id + user_id 生成或复用 session_id，保证同一用户的对话连续
+        - Step 62：群聊模式下检测 @机器人，去掉 @ 前缀，注入群聊上下文
         - 调用 Gateway.send_message() 让 Agent 处理消息（含 WebSocket 实时推送）
         - 把 Agent 回复封装成 OutgoingMessage 返回给 Adapter
 
@@ -1318,13 +1536,60 @@ class Gateway:
         # 如果 Adapter 已经自带 session_id（例如 Telegram 的 chat_id），优先使用它
         session_id = incoming.session_id or f"{incoming.channel_id}:{incoming.user_id}"
 
+        # ── Step 62：群聊感知处理 ─────────────────────────────────────────────────
+        content = incoming.text                # 获取消息内容
+        group_context = ""                     # 群聊上下文（默认为空）
+
+        # 获取当前渠道的 Adapter（用于读取群聊配置）
+        adapter = self._channels.get(incoming.channel_id)
+
+        if adapter and getattr(adapter, "is_group_chat", lambda: False)():
+            # 群聊模式：检查是否需要 @机器人
+            if getattr(adapter, "require_mention", lambda: False)():
+                bot_name = getattr(adapter, "get_bot_name", lambda: "助手")()
+                # 导入群聊处理函数
+                from core.group_chat import is_mention, strip_mention
+
+                # 检查消息是否包含 @机器人
+                if not is_mention(content, bot_name):
+                    # 未被 @ → 静默忽略，仅记录日志
+                    logger.debug(f"[群聊] 未被 @{bot_name}，忽略消息: {content[:30]!r}")
+                    # 返回空回复（Adapter 不会发送任何消息）
+                    return OutgoingMessage(
+                        text="",
+                        channel_id=incoming.channel_id,
+                        user_id=incoming.user_id,
+                        session_id=session_id
+                    )
+
+                # 被 @ → 去掉 @ 前缀
+                content = strip_mention(content, bot_name)
+                logger.debug(f"[群聊] 收到 @{bot_name} 消息，内容: {content[:50]!r}")
+
+            # 构建群聊上下文（从 IncomingMessage 的 raw 字段提取最近消息历史）
+            from core.group_chat import build_group_chat_context
+            recent_messages = getattr(incoming, "recent_group_messages", [])
+            if not recent_messages and incoming.raw:
+                # 尝试从 raw 字段提取（格式由各 Adapter 定义）
+                recent_messages = incoming.raw.get("recent_messages", []) if isinstance(incoming.raw, dict) else []
+            group_context = build_group_chat_context(recent_messages)
+
         # 调用 Gateway 已有的 send_message 方法处理消息
         # send_message 内部会找到（或创建）Session，调用 Agent 执行循环，实时推送 WebSocket 事件
         reply_text = await self.send_message(
             session_id=session_id,
-            user_input=incoming.text,
-            source=incoming.channel_id   # 标注消息来源渠道，方便日志和调试
+            user_input=content,              # 使用处理后的内容（去掉了 @ 前缀）
+            source=incoming.channel_id,      # 标注消息来源渠道，方便日志和调试
+            group_context=group_context      # Step 62：传入群聊上下文
         )
+
+        # ── Step 66 新增：Human Delay（渠道消息发送前延迟）──────────────────────
+        # 在返回 OutgoingMessage 之前应用延迟，让渠道侧（钉钉等）的回复也有自然延迟
+        # send_typing 回调：如果 Adapter 实现了 send_typing 方法，延迟期间持续发送"正在输入"
+        typing_fn = None
+        if adapter and hasattr(adapter, "send_typing"):
+            typing_fn = adapter.send_typing
+        await apply_delay(reply_text, self._human_delay_cfg, send_typing=typing_fn)
 
         # 把 Agent 的文本回复封装成出站消息格式，返回给调用方（Adapter 的 _dispatch）
         return OutgoingMessage(

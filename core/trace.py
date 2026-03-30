@@ -50,6 +50,10 @@ class TraceEvent:
     message_roles: list = field(default_factory=list)   # 各条消息的 role 列表（不记录内容，保护隐私）
     messages_digest: str = ""         # 所有消息内容的 MD5 整体指纹（相同 digest = 重复 context）
     token_estimate: int = 0           # 粗略 token 估算值（字符数 / 4，用于趋势分析而非精确计费）
+    # Upgrade45C 新增：真实 token 使用量（从 LLM API 响应中获取）
+    prompt_tokens: int = 0            # 输入 token 数（真实值）
+    completion_tokens: int = 0        # 输出 token 数（真实值）
+    total_tokens: int = 0             # 总 token 数（真实值）
     model: str = ""                   # 使用的模型名（如 MiniMax-M2.7），便于按模型筛选 trace
     note: str = ""                    # 备注信息（如 "compaction_triggered"、"ok"）
     error: str = ""                   # 如果发生错误，记录错误信息（正常时为空字符串）
@@ -103,6 +107,7 @@ class Tracer:
         messages: Optional[list] = None,      # 消息列表（可选，用于计算指纹和 token 估算）
         note: str = "",                       # 备注信息
         error: str = "",                      # 错误信息（正常调用时为空）
+        usage: Optional[dict] = None,         # Upgrade45C 新增：LLM API 返回的真实 token usage
     ) -> None:
         """
         记录一个 trace 事件，追加写入 trace.jsonl。
@@ -128,6 +133,12 @@ class Tracer:
             event.token_estimate = token_est      # 记录粗略 token 估算值
             if self.include_roles:
                 event.message_roles = roles       # 记录 role 列表（不记录内容，保护隐私）
+
+        # Upgrade45C 新增：记录真实的 token usage（从 LLM API 响应中获取）
+        if usage is not None:
+            event.prompt_tokens = usage.get("prompt_tokens", 0)
+            event.completion_tokens = usage.get("completion_tokens", 0)
+            event.total_tokens = usage.get("total_tokens", 0) or (event.prompt_tokens + event.completion_tokens)
 
         try:
             # 追加写入 JSONL 文件（每行一个 JSON 对象，便于逐行解析和 tail -f 实时查看）

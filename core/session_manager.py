@@ -364,3 +364,28 @@ class SessionManager:
 
         # 替换 session 第一条 system 消息（不影响后续对话历史）
         session.messages[0] = {"role": "system", "content": new_system_content}
+
+    # ── Step 62 新增：群聊上下文注入 ────────────────────────────────────────
+
+    def inject_group_context(self, session: "Session", group_context: str) -> None:
+        """
+        把群聊背景注入到 Session 的 System Prompt 开头。
+        
+        群聊上下文会被放在 System Prompt 的最前面（最先被 LLM 看到），
+        让 Agent 理解当前对话发生在什么群聊背景下。
+        
+        参数：
+            session: 目标 Session 实例
+            group_context: 格式化的群聊上下文字符串（由 core.group_chat.build_group_chat_context 生成）
+        """
+        if not group_context:
+            return                              # 无群聊上下文时跳过
+
+        # 获取当前 System Prompt（已被 inject_relevant_memory 修改过）
+        current_system = session.messages[0].get("content", "") if session.messages else ""
+
+        # 在最前面插入群聊上下文
+        new_system_content = f"{group_context}\n\n{current_system}"
+
+        # 替换 session 第一条 system 消息
+        session.messages[0] = {"role": "system", "content": new_system_content}

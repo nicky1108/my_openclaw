@@ -114,7 +114,7 @@
     "response_prefix": "auto"
   },
   "diagnostics": {
-    "trace_enabled": false,
+    "trace_enabled": true,
     "trace_file": "data/logs/trace.jsonl",
     "trace_include_roles": true
   },
@@ -131,7 +131,14 @@
   },
   "heartbeat": {
     "enabled": true,
-    "interval_seconds": 60
+    "interval_seconds": 60,
+    "idle_threshold_hours": 24
+  },
+  "link_understanding": {
+    "enabled": true,
+    "timeout_seconds": 3,
+    "cache_ttl_hours": 24,
+    "max_urls_per_message": 3
   },
   "dedup": {
     "ttl_seconds": 1200
@@ -147,5 +154,80 @@
   "topic": {
     "enabled": true
   },
-  "skills_dirs": ["skills", "~/.my_openclaw/skills"]
+  "skills_dirs": ["skills", "~/.my_openclaw/skills"],
+  "hot_reload": {
+    "enabled": true
+  },
+  "context_window_guard": {
+    "enabled": true,
+    "warn_threshold": 0.80,
+    "compact_threshold": 0.95,
+    "truncate_threshold": 0.99
+  },
+  "human_delay": {
+    "enabled": true,
+    "chars_per_second": 50,
+    "min_delay_ms": 300,
+    "max_delay_ms": 5000
+  },
+  "hooks": {
+    "bundled": {
+      "boot_hook": {
+        "enabled": true,
+        "config_path": "config.json"
+      },
+      "bootstrap_files_hook": {
+        "enabled": true,
+        "search_paths": [".", "docs", "context"],
+        "exclude_files": ["MEMORY.md"]
+      },
+      "session_memory_hook": {
+        "enabled": true,
+        "max_history_turns": 10,
+        "min_turns_for_summary": 3
+      }
+    }
+  },
+  "memory": {
+    "mmr_enabled": true,
+    "mmr_lambda": 0.5,
+    "temporal_decay_enabled": true,
+    "temporal_decay_half_life_days": 30
+  },
+  "gmail_hook": {
+    "enabled": false,
+    "poll_interval_seconds": 60,
+    "filter": {
+      "label": "INBOX",
+      "from": [],
+      "subject_contains": []
+    },
+    "agent_prompt_template": "你收到了一封邮件，请分析并决定处理方式：\n\n发件人：{from}\n主题：{subject}\n时间：{date}\n\n正文：\n{body}"
+  },
+  "pairing": {
+    "enabled": false
+  },
+  "routing": {
+    "enabled": false,
+    "strategy": "keyword",
+    "default_agent": "default",
+    "agents": {
+      "default": {
+        "description": "通用助手",
+        "model": null
+      },
+      "code-agent": {
+        "description": "专业代码助手，擅长编程调试",
+        "keywords": ["代码", "编程", "bug", "函数", "class", "python", "javascript", "error"],
+        "model": "claude-opus-4-5",
+        "system_prompt_extra": "你是一个专业的代码助手。请用简洁准确的技术语言回答。"
+      },
+      "writing-agent": {
+        "description": "写作助手，擅长文章邮件总结",
+        "keywords": ["写作", "文章", "邮件", "总结", "翻译", "润色"],
+        "model": "claude-3-5-sonnet-latest",
+        "system_prompt_extra": "你是一个专业的写作助手。请用流畅自然的语言输出高质量文字。"
+      }
+    }
+  }
 }

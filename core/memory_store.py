@@ -6,6 +6,11 @@ Upgrade04 相对 Step09 的三大变化：
 2. 检索方式：字符串包含 → FTS5 全文索引（SQLite 内置，无需安装额外依赖）
 3. 新增 memory_flush()：接收对话历史，返回总结好的记忆条目列表（供自动 flush 使用）
 
+Step 68 新增：
+4. MMR 重排序：平衡相关性和多样性，去除重复召回
+5. 时间衰减：新的记忆权重更高，半衰期可配置
+6. 增强召回流程：FTS5 × 3 → 时间衰减 → MMR → Top-K
+
 对工具层（tools/memory.py）的影响：
 - memory_write(category, content) 接口不变
 - memory_search(keyword) 接口不变，内部改为 FTS5 查询
@@ -21,6 +26,10 @@ import json              # 标准库：JSON 解析（用于 flush 返回值解�
 import sqlite3           # 标准库：SQLite 数据库（内置 FTS5 支持）
 import datetime          # 标准库：获取今天日期，生成文件名
 from pathlib import Path # 标准库：面向对象的路径操作
+
+# Step 68 新增：导入 MMR 和时间衰减模块
+from memory.mmr import MemoryItem, mmr_rerank
+from memory.temporal_decay import apply_decay
 
 # 记忆存储目录：memory/ 放在项目根目录，人工可以直接打开查看
 MEMORY_DIR = Path("memory")
@@ -105,14 +114,18 @@ def _fts_search(keyword: str, top_k: int = 5) -> list[dict]:
         top_k:   最多返回条数，默认 5 条
 
     返回：
-        list of dict，每项含 {"category": ..., "content": ..., "created": ...}
-        按相关性降序排列（最相关的排第一）
+        list of dict，每项含 {"id": ..., "category": ..., "content": ..., "created": ..., "rank": ...}
+        按 BM25 相关性降序排列（rank 值越小（越负）表示越相关）
 
     当 FTS5 无结果时返回空列表，调用方需 fallback 到字符串包含搜索。
 
     BM25 相关性：
     - SQLite FTS5 内置 bm25() 函数，返回值越小（越负）表示越相关
     - ORDER BY bm25() ASC 即按相关性从高到低排
+    
+    Step 68 修改：
+    - 返回值增加 id（rowid）和 rank（BM25 分数）
+    - 用于后续 MMR 和时间衰减处理
     """
     if not DB_PATH.exists():
         return []  # 索引文件不存在（首次运行，还没写过记忆），直接返回空
@@ -120,9 +133,10 @@ def _fts_search(keyword: str, top_k: int = 5) -> list[dict]:
     conn = _get_db()
     try:
         # MATCH 是 FTS5 的全文搜索语法；bm25() 计算相关性分数
+        # Step 68: 同时返回 rowid 作为记忆 ID
         cursor = conn.execute(
             """
-            SELECT category, content, created
+            SELECT rowid, category, content, created, bm25(fts_memories) as rank
             FROM fts_memories
             WHERE fts_memories MATCH ?
             ORDER BY bm25(fts_memories) ASC
@@ -137,8 +151,15 @@ def _fts_search(keyword: str, top_k: int = 5) -> list[dict]:
     finally:
         conn.close()
 
+    # 转换为字典列表，包含 id 和 rank
     return [
-        {"category": row[0], "content": row[1], "created": row[2]}
+        {
+            "id": row[0],           # rowid，记忆唯一标识
+            "category": row[1],      # 记忆分类
+            "content": row[2],       # 记忆内容
+            "created": row[3],       # 创建日期
+            "rank": row[4],          # BM25 分数（越小越相关）
+        }
         for row in rows
     ]
 
@@ -229,32 +250,99 @@ def memory_write(category: str, content: str) -> bool:
     return True
 
 
-def memory_search(keyword: str, top_k: int = 5) -> list[dict]:
+def memory_search(keyword: str, top_k: int = 5, config: dict = None) -> list[dict]:
     """
     搜索与关键词相关的记忆条目。
-
-    搜索策略：
-    1. 先用 FTS5 全文索引搜索（快、准、支持中英文分词）
-    2. FTS5 无结果时 fallback 到字符串包含搜索（兜底）
+    
+    Step 68 增强：FTS5 召回 → 时间衰减 → MMR 重排序
+    
+    召回流程：
+    1. FTS5 召回 limit × 3 条候选（扩大召回范围）
+    2. 时间衰减：新的记忆权重更高（半衰期可配置）
+    3. MMR 重排序：去除重复内容，确保多样性
+    4. 返回 top_k 条最相关且多样的记忆
 
     参数：
         keyword: 搜索关键词
         top_k:   最多返回条数，默认 5
+        config:  配置字典（可选），支持以下配置项：
+            - memory.mmr_enabled: 是否启用 MMR（默认 True）
+            - memory.mmr_lambda: MMR 相关性权重（默认 0.5）
+            - memory.temporal_decay_enabled: 是否启用时间衰减（默认 True）
+            - memory.temporal_decay_half_life_days: 半衰期天数（默认 30）
 
     返回：
         list of dict，每项含 {"category": ..., "content": ..., "created": ...}
-        按相关性排序（FTS5 模式）或文件日期倒序（fallback 模式）
+        按增强后的相关性排序
 
     接口与 Step09 完全一致，tools/memory.py 无需修改。
     """
-    # 先尝试 FTS5 检索
-    results = _fts_search(keyword, top_k)
+    # Step 68：从配置中读取排序参数
+    if config is None:
+        config = {}
+    
+    memory_cfg = config.get("memory", {})
+    
+    # MMR 配置
+    mmr_enabled = memory_cfg.get("mmr_enabled", True)      # 是否启用 MMR
+    mmr_lambda = memory_cfg.get("mmr_lambda", 0.5)         # 相关性权重
+    
+    # 时间衰减配置
+    decay_enabled = memory_cfg.get("temporal_decay_enabled", True)  # 是否启用衰减
+    half_life_days = memory_cfg.get("temporal_decay_half_life_days", 30.0)  # 半衰期
 
-    if not results:
+    # 步骤 1：FTS5 召回 limit × 3 条候选（扩大召回范围，为 MMR 提供足够候选）
+    # 为什么是 × 3？→ MMR 需要足够的候选来筛选多样性
+    candidate_limit = top_k * 3
+    raw_results = _fts_search(keyword, candidate_limit)
+
+    if not raw_results:
         # FTS5 无结果（或索引不存在），fallback 到字符串包含
-        results = _fallback_search(keyword, top_k)
+        raw_results = _fallback_search(keyword, candidate_limit)
+        
+        if not raw_results:
+            return []  # 完全没有结果，直接返回空
 
-    return results
+    # 步骤 2：转换为 MemoryItem 格式
+    # FTS5 BM25 分数是负数（越小越相关），需要归一化到 [0, 1]
+    
+    # 提取所有分数（取绝对值，因为 BM25 返回负数）
+    scores = [abs(row.get("rank", 1.0)) for row in raw_results]
+    max_score = max(scores) if scores else 1.0
+    
+    # 创建 MemoryItem 列表
+    candidates = [
+        MemoryItem(
+            content=row["content"],
+            score=abs(row.get("rank", 1.0)) / max_score,  # 归一化到 [0, 1]
+            created_at=row.get("created", ""),              # 用于时间衰减
+            category=row.get("category", ""),
+            memory_id=row.get("id"),
+        )
+        for row in raw_results
+    ]
+
+    # 步骤 3：时间衰减（新记忆权重更高）
+    if decay_enabled:
+        candidates = apply_decay(candidates, half_life_days=half_life_days)
+
+    # 步骤 4：MMR 重排序（去除重复，确保多样性）
+    if mmr_enabled:
+        candidates = mmr_rerank(candidates, k=top_k, lambda_=mmr_lambda)
+    else:
+        # 仅按衰减后的分数排序
+        candidates = sorted(candidates, key=lambda x: x.score, reverse=True)[:top_k]
+
+    # 步骤 5：转换回字典格式（与原有格式兼容）
+    return [
+        {
+            "content": c.content,
+            "created": c.created_at,      # 注意：字段名保持兼容
+            "category": c.category,
+            "id": c.memory_id,
+        }
+        for c in candidates
+    ]
 
 
 def memory_load_recent(limit: int = 10) -> list[dict]:

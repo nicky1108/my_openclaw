@@ -1,0 +1,27 @@
+{
+  "timestamp": "2026-03-30T09:01:41.151215",
+  "checks": {
+    "boot_md_exists": {
+      "passed": true,
+      "message": "BOOT.md 文件存在 (1178 bytes)"
+    },
+    "config_valid": {
+      "passed": true,
+      "message": "配置文件 config.json 加载成功"
+    },
+    "required_dirs": {
+      "passed": true,
+      "message": "必需目录检查通过: data, logs, memory"
+    },
+    "api_keys_configured": {
+      "passed": false,
+      "message": "未检测到有效的 API Keys 配置"
+    }
+  },
+  "summary": {
+    "total_checks": 4,
+    "passed_checks": 3,
+    "failed_checks": 1,
+    "overall_status": "warning"
+  }
+}
