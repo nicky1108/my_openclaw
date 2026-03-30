@@ -43,11 +43,9 @@ bakcode/
 static_backup/
 
 # 备份文件
-*bak.py
-*bak.txt
-*bak.md
-*bak.toml
-*bak.json
+*.bak
+*bak*
+*bak.*
 *upgrade*bak*
 *_upgrade*bak*
 
