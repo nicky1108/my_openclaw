@@ -364,13 +364,12 @@ class Gateway:
 
     async def _run_agent(self, session_id: str, message: str) -> None:
         """
-        异步执行 Agent，把 Agent 的每步输出以 event 帧实时推给前端。
+        异步执行 Agent，使用流式输出（stream_turn）逐 token 推送给前端。
         在 _handle_chat_send 中通过 asyncio.create_task 后台运行，不阻塞消息循环。
         """
         session = await self.session_manager.get_or_create(session_id)  # 获取或创建 Session
 
         # ── Upgrade27：开始处理用户消息前，记录当前 in-flight 主任务说明 ─────
-        # 这样 /btw 旁路调用才能知道主任务是什么
         session.in_flight_prompt = message
 
         # ── 记忆注入：根据用户消息内容更新 System Prompt 里的相关记忆块 ──────
@@ -386,75 +385,75 @@ class Gateway:
             "session_id": session_id,
         })
 
-        # 推送「开始处理」事件，让前端显示加载动画
-        thinking_event = EventFrame(
-            event_type=Method.AGENT_THINKING,
-            data={"status": "start"},
-            session_id=session_id
-        )
-        await self._broadcast(session_id, thinking_event.to_dict())  # 用 to_dict()，_broadcast 内部会 json.dumps
-
         # ── Upgrade06 修正：通过 context 注入 gateway 和 session_id ──
-        # run_shell_handler 通过 context 参数获取 gateway，实现弹窗审批
         self._agent.registry.set_context({
-            "gateway": self,                          # Gateway 实例，供审批弹窗使用
-            "session_key": session_id,                # 当前会话 ID
-            "session_manager": self.session_manager,  # 会话管理器
+            "gateway": self,
+            "session_key": session_id,
+            "session_manager": self.session_manager,
         })
 
+        # 流式输出：收集完整回复用于后续处理
+        full_content = ""
+        messages = session.get_messages()
+
         try:
-            # 执行 Agent 主循环
-            # Agent.run() 接受：messages, on_assistant_message, on_tool_result
-            # 注意：没有 on_tool_call 参数，工具调用事件由 on_tool_result 间接触发
+            # 使用 stream_turn 流式执行，逐 token 广播给前端
+            async for event in self._agent.stream_turn(messages, session_id=session_id):
+                if event["type"] == "text_delta":
+                    # 文字 token：广播给所有订阅者
+                    full_content += event["delta"]
+                    await self._broadcast(session_id, {
+                        "type": "text_delta",
+                        "delta": event["delta"],
+                        "session_id": session_id,
+                    })
+                elif event["type"] == "tool_start":
+                    # 工具开始：通知前端显示 loading
+                    await self._broadcast(session_id, {
+                        "type": "tool_start",
+                        "tool_name": event["tool_name"],
+                        "session_id": session_id,
+                    })
+                elif event["type"] == "tool_end":
+                    # 工具结束：通知前端隐藏 loading
+                    await self._broadcast(session_id, {
+                        "type": "tool_end",
+                        "tool_name": event["tool_name"],
+                        "result": event["result"],
+                        "session_id": session_id,
+                    })
+                elif event["type"] == "done":
+                    # 本轮完成
+                    await self._broadcast(session_id, {
+                        "type": "done",
+                        "session_id": session_id,
+                    })
 
-            # Upgrade10：compaction 回调，广播事件通知前端
-            async def on_compaction(compacted_messages):
-                session.messages = compacted_messages
-                await self.session_manager.flush_session(session)
-                # 广播 compaction 事件
-                compaction_event = EventFrame(
-                    event_type="compaction",
-                    data={"status": "completed", "message": "对话历史已自动压缩"},
-                    session_id=session_id
-                )
-                await self._broadcast(session_id, compaction_event.to_dict())
+            # stream_turn 已把 assistant 消息和 tool 结果追加到 messages
+            # 需要同步回 session
+            current_count = session.get_message_count()
+            new_messages = messages[current_count:]
+            for msg in new_messages:
+                if msg.get("role") == "assistant":
+                    session.add_assistant_message(msg)
+                elif msg.get("role") == "tool":
+                    session.messages.append(msg)
+            await self.session_manager.flush_session(session)
 
-            reply = await self._agent.run(
-                messages=session.get_messages(),
-                on_assistant_message=lambda msg: None,   # assistant 消息已由 Agent 内部处理
-                on_tool_result=lambda msg: None,         # 工具结果已由 Agent 内部处理
-                on_compaction=on_compaction,             # Upgrade10：compaction 回调
-            )
+            # 流式输出已完成，full_content 已包含完整回复
+            reply = full_content
 
-            session.add_assistant_message(reply)   # 把 Agent 回复加入对话历史
-            await self.session_manager.flush_session(session)  # Agent 回复立即写盘
-
-            # Upgrade30：解析 WebSocket 渠道的回复前缀
-            # 渠道 ID 为 "websocket"（与钉钉等外部渠道区分），只查渠道级和全局配置
-            # Web UI 默认 response_prefix 配置为空或不配置时不加前缀，按需在 config.json 开启
-            ws_prefix = resolve_response_prefix(config=self._config, channel="websocket")
-            reply_content = f"{ws_prefix} {reply}" if ws_prefix else reply  # 有前缀则拼接，否则原样
-
-            # 推送最终回复（reply_content 已含可选前缀）
-            reply_event = EventFrame(
-                event_type=Method.AGENT_REPLY,
-                data={"content": reply_content},  # 使用处理过前缀的内容推送给前端
-                session_id=session_id
-            )
-            await self._broadcast(session_id, reply_event.to_dict())  # 用 to_dict()，_broadcast 内部会 json.dumps
-
-            # ── Upgrade25：触发 MESSAGE_SENT（消息已发出，发后通知）─────────────────
+            # ── Upgrade25：触发 MESSAGE_SENT ─────────────────
             sent_ctx = HookContext(
                 event=HookEvent.MESSAGE_SENT,
                 session_id=session_id,
-                message_content=reply,  # Agent 的回复内容
+                message_content=reply,
             )
-            await hook_registry.emit(HookEvent.MESSAGE_SENT, sent_ctx)  # 不检查 cancelled，消息已发不可撤回
+            await hook_registry.emit(HookEvent.MESSAGE_SENT, sent_ctx)
 
-            # Upgrade45C：WebSocket 渠道也需要生成话题标题
-            # 条件：首轮对话（只有 system + user + assistant 3条消息）+ topic 功能启用
+            # Upgrade45C：生成话题标题
             topic_enabled = self._config.get("topic", {}).get("enabled", True)
-            is_first_turn = len(session.messages) == 3  # system + user + assistant = 3条
+            is_first_turn = len(session.messages) == 3
             if is_first_turn and topic_enabled:
                 asyncio.create_task(
                     self._update_session_topic(
@@ -465,15 +464,13 @@ class Gateway:
                 )
 
         except Exception as e:
-            # Agent 执行出错：推送错误事件，不让前端无声无息地等待
             error_event = EventFrame(
                 event_type="agent.error",
                 data={"message": str(e)},
                 session_id=session_id
             )
-            await self._broadcast(session_id, error_event.to_dict())  # 用 to_dict()，_broadcast 内部会 json.dumps
+            await self._broadcast(session_id, error_event.to_dict())
         finally:
-            # ── Upgrade27：主任务处理完成后，清空 in_flight_prompt ─────────────────
             session.in_flight_prompt = None
 
     # ─── Upgrade06 新增：审批请求和响应处理 ────────────────────────────────────

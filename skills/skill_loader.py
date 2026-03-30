@@ -35,6 +35,7 @@ class SkillMeta:
     allowed_tools: list = field(default_factory=list)   # 允许调用的工具名白名单（空表示不限制）
     user_invocable: bool = False            # 是否支持斜杠命令（/name arg）触发
     license: str = ""                       # 许可证（可选）
+    template_only: bool = False             # 是否仅为模板（无 tools.py）
 
 
 @dataclass
@@ -107,10 +108,20 @@ class SkillLoader:
             tools_py = os.path.join(skill_dir, "tools.py")   # tools.py 路径
             if not os.path.isfile(skill_md):   # 必须有 SKILL.md，否则不是合法 Skill
                 continue
-            if not os.path.isfile(tools_py):   # 必须有 tools.py，否则无工具可注册
-                logger.warning(f"[SkillLoader] {skill_dir}: 有 SKILL.md 但缺少 tools.py，跳过")
+            if not os.path.isfile(tools_py):   # 没有 tools.py：加载为模板
+                logger.info(f"[SkillLoader] 发现用户模板 Skill: {skill_dir}（缺少 tools.py）")
+                meta = self._load_meta_only(skill_dir)
+                if meta:
+                    # 创建模板 Skill 对象
+                    template_skill = LoadedSkill(
+                        meta=meta,
+                        instructions="",        # 无正文
+                        handlers={},            # 无 handler
+                        tool_schemas=[],        # 无工具 schema
+                    )
+                    result[meta.name] = template_skill
                 continue
-            skill = self._load_one(skill_dir)  # 尝试加载单个 Skill
+            skill = self._load_one(skill_dir)  # 尝试加载完整 Skill
             if skill:                          # 加载成功则加入结果字典
                 result[skill.meta.name] = skill
         return result
@@ -246,6 +257,25 @@ class SkillLoader:
         """
         return self._skills.get(command)  # Skill name 即斜杠命令名
 
+    def _load_meta_only(self, skill_dir: str) -> Optional[SkillMeta]:
+        """
+        仅加载 SKILL.md 的元数据（用于仅有 SKILL.md 的模板目录）。
+        """
+        skill_md_path = os.path.join(skill_dir, "SKILL.md")
+        try:
+            with open(skill_md_path, "r", encoding="utf-8") as f:
+                content = f.read()
+        except OSError as e:
+            logger.error(f"[SkillLoader] 读取 {skill_md_path} 失败：{e}")
+            return None
+
+        # 复用 _parse_skill_md 只取元数据部分
+        meta, _ = self._parse_skill_md(content, skill_dir)
+        if meta:
+            meta.template_only = True  # 标记为模板
+            meta.path = skill_dir      # 补充路径
+        return meta
+
     def get_system_context(self) -> str:
         """
         生成注入 System Prompt 的 Skill 上下文字符串。
@@ -264,22 +294,35 @@ class SkillLoader:
 
         return "\n".join(parts)  # 拼接为完整字符串
 
-    def list_skills(self) -> list[dict]:
+    def list_skills(self) -> dict:
         """
-        返回所有已加载 Skill 的摘要信息列表（用于 /skills 管理接口）。
+        返回所有已加载 Skill 的分类信息（用于 /skills 管理接口）。
+        按类别分为系统 Skill 和用户模板。
         """
-        return [
-            {
-                "name": skill.meta.name,                  # Skill 名称
-                "description": skill.meta.description,    # 描述
-                "version": skill.meta.version,            # 版本号
-                "tool_count": len(skill.handlers),        # 工具数量
-                "path": skill.meta.path,                  # 目录路径
-                "allowed_tools": skill.meta.allowed_tools,  # 工具白名单
-                "user_invocable": skill.meta.user_invocable,  # 是否支持斜杠命令
+        system_skills = []
+        user_templates = []
+
+        for skill in self._skills.values():
+            info = {
+                "name": skill.meta.name,
+                "description": skill.meta.description,
+                "version": skill.meta.version,
+                "tool_count": len(skill.handlers),
+                "path": skill.meta.path,
+                "allowed_tools": skill.meta.allowed_tools,
+                "user_invocable": skill.meta.user_invocable,
+                "template_only": skill.meta.template_only,
             }
-            for skill in self._skills.values()
-        ]
+            
+            if skill.meta.template_only:
+                user_templates.append(info)
+            else:
+                system_skills.append(info)
+
+        return {
+            "system_skills": system_skills,
+            "user_templates": user_templates,
+        }
 
     def get_handlers(self) -> dict:
         """

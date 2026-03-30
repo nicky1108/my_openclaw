@@ -182,6 +182,32 @@ export default function ChatView({
       }
     }
 
+    // 流式输出事件（Upgrade46：新增流式支持）
+    if (frame.type === "text_delta") {
+      // 文字片段：追加到当前 assistant 消息或创建新消息
+      const delta = frame.delta as string;
+      setMessages((prev) => {
+        const last = prev[prev.length - 1];
+        if (last && last.role === "assistant") {
+          // 追加到现有 assistant 消息
+          return [...prev.slice(0, -1), { ...last, content: last.content + delta }];
+        } else {
+          // 创建新的 assistant 消息
+          return [...prev, { role: "assistant", content: delta }];
+        }
+      });
+      setProcessing(true);
+    } else if (frame.type === "tool_start") {
+      // 工具开始：可以显示 loading 状态
+      setProcessing(true);
+    } else if (frame.type === "tool_end") {
+      // 工具结束
+      setProcessing(false);
+    } else if (frame.type === "done") {
+      // 流式完成
+      setProcessing(false);
+    }
+
     // 旧版兼容：处理旧格式消息
     if (frame.type === "user_message") {
       // 用户消息广播回来（多窗口同步）
@@ -246,7 +272,14 @@ export default function ChatView({
   }
 
   return (
-    <div style={styles.container}>
+    <>
+      {/* 全局动画定义 */}
+      <style>{`
+        @keyframes spin {
+          to { transform: rotate(360deg); }
+        }
+      `}</style>
+      <div style={styles.container}>
       {/* 顶部连接状态栏 */}
       <div style={styles.header}>
         {/* 返回按钮（仅在有 onBack 回调时显示） */}
@@ -310,7 +343,10 @@ export default function ChatView({
 
         {/* 处理中显示加载提示 */}
         {processing && (
-          <div style={styles.thinking}>Agent 正在思考...</div>
+          <div style={styles.thinking}>
+            <span style={styles.spinner}></span>
+            Agent 正在思考...
+          </div>
         )}
 
         {/* 底部锚点：用于自动滚动到最新消息 */}
@@ -340,6 +376,7 @@ export default function ChatView({
         </button>
       </div>
     </div>
+    </>
   );
 }
 
@@ -521,7 +558,19 @@ const styles: Record<string, React.CSSProperties> = {
     fontSize: "13px",                         // 小号字
     padding: "8px 0",                         // 上下边距
     fontStyle: "italic",                      // 斜体
+    display: "flex",                          // 弹性布局
+    alignItems: "center",                     // 垂直居中
+    gap: "8px",                               // 图标和文字间距
   },
+  spinner: {
+    display: "inline-block",
+    width: "14px",
+    height: "14px",
+    border: "2px solid #e5e7eb",              // 浅灰边框
+    borderTopColor: "#9ca3af",                // 深灰顶部（旋转时形成缺口）
+    borderRadius: "50%",                      // 圆形
+    animation: "spin 1s linear infinite",     // 旋转动画
+  } as React.CSSProperties,
   inputArea: {
     display: "flex",                          // 水平排列
     alignItems: "flex-end",                   // 底部对齐

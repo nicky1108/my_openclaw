@@ -1289,9 +1289,9 @@ async def list_sessions():
 async def list_skills():
     """
     Upgrade07 新增：列出所有已加载的 Skill 信息。
-    返回各 Skill 的名称、描述、版本、工具数量、路径、白名单等。
+    返回系统 Skill 和用户模板两类。
     """
-    return {"skills": skill_loader.list_skills()}  # 调用 SkillLoader 的 list_skills 方法
+    return skill_loader.list_skills()  # 已返回分类结构
 
 
 # ── Step 72 新增：Model Catalog REST 接口 ─────────────────────────────────────

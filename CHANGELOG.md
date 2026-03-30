@@ -7,6 +7,48 @@
 
 ---
 
+## [v9.3] - 2026-03-30
+
+### 流式输出 + Skill 分类管理 + 加载动画
+
+本次更新启用流式输出、重构 Skill 分类展示、添加加载动画，并修复消息重复问题。
+
+### ✨ 新功能
+
+#### 流式输出（逐字显示）
+- 后端 `_run_agent` 改用 `stream_turn()` 流式执行
+- 逐 token 广播 `text_delta` 事件，前端实时追加显示
+- 工具调用事件（`tool_start`/`tool_end`）实时通知
+
+#### Skill 分类管理
+- **系统 Skill**：完整 Skill（SKILL.md + tools.py），展示工具列表
+- **用户模板**：仅有 SKILL.md 的 Skill，虚线边框灰色背景，提示"需补充 tools.py"
+- 后端 `SkillLoader` 支持加载模板（`template_only` 标记）
+- API 返回分类结构：`{"system_skills": [...], "user_templates": [...]}`
+
+#### 加载动画
+- "Agent 正在思考..." 添加旋转 spinner 动画
+- 使用 CSS `@keyframes spin` 实现
+
+### 🐛 Bug 修复
+
+#### 消息重复
+- **原因**：流式输出完成后又发送 `AGENT_REPLY` 事件
+- **修复**：移除 `AGENT_REPLY`，只保留流式事件
+
+#### Skill 列表字段不匹配
+- **原因**：前端用 `tools`，后端返回 `allowed_tools`/`tool_count`
+- **修复**：前端接口定义与后端对齐
+
+### 📁 修改文件
+- `gateway/gateway.py` — `_run_agent` 改用流式输出
+- `skills/skill_loader.py` — 支持模板加载，分类返回
+- `server.py` — `/skills` API 返回分类结构
+- `web/src/views/ChatView.tsx` — 流式事件处理，加载动画
+- `web/src/views/SkillsManager.tsx` — 分类展示，双列表
+
+---
+
 ## [v9.2] - 2026-03-30
 
 ### 命令审批流程修复 + 对话流内嵌审批 UI
