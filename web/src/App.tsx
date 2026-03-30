@@ -12,7 +12,8 @@ import CronManager from "./views/CronManager";              // Cron 定时任务
 import UsageChart from "./views/UsageChart";                // Usage 统计图表视图
 import LLMSettings from "./views/LLMSettings";              // LLM 模型管理视图（Upgrade 43D）
 import ChannelSettings from "./views/ChannelSettings";      // Channel 渠道配置视图（Upgrade 43D）
-import SetupWizard from "./views/SetupWizard";              // 安装向导（Upgrade 45B）
+import SetupWizard from "./views/SetupWizard"
+import LogsPage from "./pages/LogsPage"  // Step 77：日志分析页;              // 安装向导（Upgrade 45B）
 
 // 导航菜单项定义（id / label / emoji 图标）
 const NAV_ITEMS = [
@@ -21,7 +22,8 @@ const NAV_ITEMS = [
   { id: "sessions", label: "历史", emoji: "\u{1F4D1}" },      // 笔记本图标
   { id: "skills", label: "Skills", emoji: "\u{1F50C}" },      // 插头图标
   { id: "crons", label: "定时任务", emoji: "\u{23F0}" },      // 闹钟图标
-  { id: "usage", label: "用量统计", emoji: "\u{1F4CA}" },     // 图表图标
+  { id: "usage", label: "用量统计", emoji: "\u{1F4CA}" },
+  { id: "logs", label: "日志", emoji: "\u{1F4CB}" },     // 图表图标
   // ── 设置分组（Upgrade 43D 新增）──
   { id: "settings_llm", label: "LLM 模型", emoji: "\u{1F916}" },     // 机器人图标
   { id: "settings_channels", label: "渠道配置", emoji: "\u{1F4E1}" }, // 卫星天线图标
@@ -118,6 +120,9 @@ export default function App() {
         return <CronManager />;
       case "usage":
         return <UsageChart />;
+      // Step 77：日志分析页
+      case "logs":
+        return <LogsPage />;
       // ── 设置分组视图（Upgrade 43D 新增）──
       case "settings_llm":
         return <LLMSettings />;

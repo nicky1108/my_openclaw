@@ -71,9 +71,9 @@ export default function LLMSettings() {
   async function handleSetPrimary(model_id: string) {
     try {
       await setPrimaryModel(model_id);
-      // 本地更新 primary_model，不需要重新请求
-      setLlmConfig((prev) => ({ ...prev, primary_model: model_id }));
-      showToast(`主模型已切换为 ${model_id}`);
+      // 重新拉取配置，确保前后端数据一致（模型 id 和位置都会变）
+      await loadConfig();
+      showToast(`主模型已切换`);
     } catch (e) {
       showToast("切换主模型失败");
     }

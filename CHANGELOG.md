@@ -7,6 +7,115 @@
 
 ---
 
+## [v10.0] - 2026-03-30
+
+### 多媒体理解 + TTS语音输出 + 日志分析Web UI
+
+本次更新是 my_openclaw 的重大版本升级，新增三大核心能力：多媒体内容理解、语音合成输出、以及可视化的日志分析系统。
+
+### ✨ 新功能
+
+#### Step 75 - 多媒体理解 (Media Understanding)
+- **图片分析工具** (`media_analyze_image`)
+  - 支持 JPEG/PNG/GIF/WEBP 格式
+  - 自动压缩超过 5MB 的大图
+  - 通过 Vision LLM 分析图片内容并回答用户问题
+  - 依赖: Pillow
+
+- **视频分析工具** (`media_analyze_video`)
+  - 使用 ffmpeg 提取均匀分布的关键帧
+  - 可配置最大帧数 (默认 5 帧)
+  - 通过 Vision LLM 分析视频内容
+  - 依赖: ffmpeg (系统命令)
+
+- **音频转录工具** (`media_transcribe_audio`)
+  - 本地 CPU 运行，使用 faster-whisper 模型
+  - 支持多语言 (zh/en/ja/ko 等)
+  - 自动 int8 量化，降低内存占用
+  - 依赖: faster-whisper
+
+#### Step 76 - TTS 语音输出 (Text-to-Speech)
+- **双引擎架构**
+  - 主引擎: Edge TTS (Microsoft Azure 免费 TTS)
+    - 支持中文/英文多音色 (晓晓、云希、Jenny、Guy 等)
+    - 可调节语速和音量
+  - 备用引擎: 系统 TTS (macOS say / Linux espeak-ng)
+    - 离线可用，无需网络
+
+- **工具函数**
+  - `tts_speak`: 生成语音并自动播放
+  - `tts_synthesize_file`: 生成语音保存到文件
+  - 自动检测最佳可用引擎，优雅降级
+
+#### Step 77 - 日志分析 Web UI
+- **实时日志流**
+  - WebSocket 实时推送新日志条目
+  - 最多保留 500 条，自动滚动
+
+- **统计看板**
+  - 今日 Token 使用量
+  - LLM 平均响应延迟
+  - 工具调用成功率
+  - ERROR 错误计数
+  - 每 30 秒自动刷新
+
+- **过滤与搜索**
+  - 按模块过滤 (llm/tool/session/channel)
+  - 按级别过滤 (DEBUG/INFO/WARNING/ERROR)
+  - 按时间范围 (今天/1小时/24小时)
+  - Session ID 精确匹配
+  - 关键词全文搜索
+
+- **交互功能**
+  - 点击日志展开完整 JSON 详情
+  - ERROR 级别红色高亮
+  - Session 关联跳转
+  - 实时/历史模式切换
+
+### 📁 新增文件
+
+```
+tools/media/
+├── __init__.py
+├── image_tool.py       # 图片分析
+tools/media/
+├── video_tool.py       # 视频分析
+tools/media/
+├── audio_tool.py       # 音频转录
+tools/tts/
+├── __init__.py
+├── edge_tts_engine.py  # Edge TTS 引擎
+├── system_tts_engine.py # 系统 TTS 引擎
+├── tts_tool.py         # TTS 工具封装
+logging_/
+├── reader.py           # 日志读取器
+├── broadcaster.py      # WebSocket 广播器
+api/
+├── logs.py             # 日志 API 路由
+web/src/pages/
+├── LogsPage.tsx        # 日志分析页面
+web/src/components/
+├── LogStatsBar.tsx     # 统计看板
+├── LogFilterBar.tsx    # 过滤栏
+└── LogList.tsx         # 日志列表
+```
+
+### 🔧 修改文件
+- `server.py` - 注册多媒体工具、TTS 工具、日志 API 路由和 WebSocket
+- `logging_/manager.py` - 挂载 BroadcastHandler 实现实时广播
+- `logging_/__init__.py` - 导出广播器和读取器
+- `web/src/App.tsx` - 添加日志页面导航入口
+- `requirements.txt` - 新增 pillow、faster-whisper、edge-tts 依赖
+
+### 📝 依赖更新
+```
++ pillow>=10.0.0
++ faster-whisper>=0.10.0
++ edge-tts>=6.0.0
+```
+
+---
+
 ## [v9.3] - 2026-03-30
 
 ### 流式输出 + Skill 分类管理 + 加载动画

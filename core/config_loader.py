@@ -84,6 +84,15 @@ def trust_add(command: str) -> None:
     _safe_commands.add(command.strip())  # 把命令加入运行时白名单集合（strip 去除首尾空白）
 
 
+def invalidate_cache() -> None:
+    """
+    清除 config 缓存，下次调用 load_config() 时重新读取文件。
+    用于配置热重载场景（如 WebUI 切换主模型后需要重新加载配置）。
+    """
+    global _config
+    _config = {}
+
+
 def get_profile() -> str:
     """返回当前 profile（dev / prod）"""
     if not _config:

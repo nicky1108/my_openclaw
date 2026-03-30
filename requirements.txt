@@ -37,3 +37,8 @@ dingtalk-stream>=0.24.0  # 钉钉 Stream 模式
 # ── 可选：浏览器自动化 ────────────────────────────────
 playwright>=1.40.0       # Playwright Chromium（Step 73 Browser 工具）
                          # 安装后还需运行：playwright install chromium
+
+# Step 75: 多媒体理解工具依赖
+pillow>=10.0.0
+faster-whisper>=0.10.0
+edge-tts>=6.1.0

@@ -37,6 +37,14 @@ from core.config_loader import load_config   # Upgrade18 新增：从 config.jso
 from core.queue_manager import queue_manager  # Upgrade23 新增：消息队列管理器
 from core.hooks import hook_registry, HookEvent, HookContext  # Upgrade25：Hooks 事件体系
 from agents.context_window_guard import ContextWindowGuard  # Step 65 新增：Context Window 保护
+import time  # Step 74：用于计算工具执行延迟
+
+# Step 74：结构化日志
+from logging_ import get_logger  # 导入结构化日志获取函数
+
+# 获取 Agent 模块的 logger
+logger = get_logger("agent")
+
 
 # 模块级 logger，用于记录工具并发执行的开始/完成日志
 # 为什么用模块级：多个 Agent 实例共享同一 logger，避免每次创建实例都新建 logger
@@ -521,15 +529,42 @@ class Agent:
                 async with self._tool_sem:   # 进入限流区：最多 max_concurrent_tools 个工具同时执行
                     _logger.debug(f"[tool_runner] 开始执行工具：{tool_name}")  # 工具开始时记录，可观察并发
                     start_time = asyncio.get_event_loop().time()  # 记录开始时间，计算耗时
+                    
+                    # Step 74：记录工具调用开始（结构化日志）
+                    logger.info("tool_call_start", extra={
+                        "event": "tool_call_start",
+                        "log_module": "agent",
+                        "tool_name": tool_name,
+                        "session_id": session_id,
+                    })
+                    
                     # Upgrade21：注入 llm_client 和 tool_registry 到 context，供 spawn_agent 使用
                     context = self.registry.get_context()  # 获取当前 context（可能已有 channel_adapter 等）
                     context["llm_client"] = self.llm_client  # 注入 LLM 客户端，供子代理创建时使用
                     context["tool_registry"] = self.registry  # 注入工具注册表，供子代理共享工具
                     context["session_id"] = session_id  # [Upgrade32] 注入 session_id，供 set_fast_mode 工具获取当前会话
                     self.registry.set_context(context)  # 更新 context
-                    result = await self.registry.execute(tc.name, tc.args)  # 调用注册表执行工具
+                    
+                    try:
+                        result = await self.registry.execute(tc.name, tc.args)  # 调用注册表执行工具
+                        _ok = True
+                    except Exception as e:
+                        result = str(e)
+                        _ok = False
+                    
                     elapsed = asyncio.get_event_loop().time() - start_time  # 计算执行耗时
                     _logger.debug(f"[tool_runner] 工具完成：{tool_name}，耗时 {elapsed:.2f}s")  # 完成时记录耗时
+                    
+                    # Step 74：记录工具调用完成（结构化日志）
+                    logger.info("tool_call", extra={
+                        "event": "tool_call",
+                        "log_module": "agent",
+                        "tool_name": tool_name,
+                        "session_id": session_id,
+                        "result_ok": _ok,
+                        "latency_ms": int(elapsed * 1000),
+                    })
+                    
                     return result  # 返回工具结果字符串
 
             # asyncio.gather 并发提交所有工具任务

@@ -37,6 +37,18 @@ from starlette.responses import Response as StarletteResponse
 # 核心模块
 from core.tool_registry import ToolRegistry          # 工具注册表（管理所有工具的 handler）
 from core.llm_client import LLMClient                # LLM 客户端（调用大模型 API）
+
+# ── Step 74：结构化日志初始化 ─────────────────────────────────────────────
+from logging_ import setup_logging  # 导入日志初始化函数
+from logging_.broadcaster import init_broadcaster, get_log_broadcaster  # Step 77：日志广播器
+from api.logs import router as logs_router  # Step 77：日志分析 API
+
+# 在所有模块加载前初始化日志（最早调用，确保所有模块日志输出为 JSONL）
+setup_logging(
+    log_dir="logs",       # 日志目录
+    level="INFO",         # 最低日志级别
+    console=True          # 开发模式：终端输出可读文本
+)
 from core.tool_parser import ToolParser              # 工具调用解析器
 from core.prompt_builder import PromptBuilder        # 构建 OpenAI function calling 的 tools 参数
 from core.session_manager import SessionManager      # 会话管理器（Session 持久化）
@@ -337,6 +349,37 @@ def build_registry() -> ToolRegistry:
         skill_inst_tool_name = skill_inst_schema["name"]                   # 工具名（扁平格式）
         skill_inst_handler = skill_inst_handlers[skill_inst_tool_name]     # 对应的处理函数
         _register_from_schema(skill_inst_tool_name, skill_inst_handler, [skill_inst_schema])
+
+    # ── Step 75：注册 media（多媒体理解）工具 ─────────────────────────────────
+    # 图片分析、视频分析、音频转文字，任一依赖缺失时优雅降级
+    try:
+        # 分别导入三个子工具的 handler 和 schema
+        from tools.media.image_tool import SKILL_HANDLERS as IMG_H, SKILL_TOOL_SCHEMAS as IMG_S
+        from tools.media.video_tool import SKILL_HANDLERS as VID_H, SKILL_TOOL_SCHEMAS as VID_S
+        from tools.media.audio_tool import SKILL_HANDLERS as AUD_H, SKILL_TOOL_SCHEMAS as AUD_S
+        
+        # 合并到工具注册表
+        _register_from_schema("media_analyze_image", IMG_H["media_analyze_image"], IMG_S)
+        _register_from_schema("media_analyze_video", VID_H["media_analyze_video"], VID_S)
+        _register_from_schema("media_transcribe_audio", AUD_H["media_transcribe_audio"], AUD_S)
+        
+        logger.info("[Skill] media 工具已注册（图片/视频/音频，共 3 个工具）")
+    except ImportError as e:
+        # 依赖未安装时优雅降级，不影响其他功能
+        logger.warning(f"[Skill] media 工具加载失败（缺少依赖）: {e}")
+
+    # ── Step 76：注册 tts（文字转语音）工具 ───────────────────────────────────
+    # 优先 Edge TTS（高音质，免费），自动降级到系统 TTS
+    try:
+        # 导入 TTS 工具的 handler 和 schema
+        from tools.tts.tts_tool import SKILL_HANDLERS as TTS_H, SKILL_TOOL_SCHEMAS as TTS_S
+        # 合并到工具注册表
+        _register_from_schema("tts_speak", TTS_H["tts_speak"], [TTS_S[0]])
+        _register_from_schema("tts_synthesize_file", TTS_H["tts_synthesize_file"], [TTS_S[1]])
+        logger.info("[Skill] tts 工具已注册（tts_speak + tts_synthesize_file，共 2 个工具）")
+    except ImportError as e:
+        # TTS 依赖未安装时优雅降级
+        logger.warning(f"[Skill] tts 工具加载失败: {e}")
 
     return registry
 
@@ -802,6 +845,10 @@ async def lifespan(app: FastAPI):
     from core.acp_protocol import set_acp_agent  # 延迟导入避免循环依赖
     set_acp_agent(agent)  # 将 agent 实例设置给 ACP 协议模块
 
+    # ── 注册 Agent 到配置热重载管理器（支持 WebUI 切换主模型后立即生效） ──────────
+    from core.config_reload import config_reload_manager
+    config_reload_manager.set_agent(agent)
+
     # 创建 SessionManager（管理对话历史，支持持久化）
     session_manager = SessionManager(base_system_prompt=base_system_prompt, session_ttl=3600)
     
@@ -1144,6 +1191,9 @@ app.add_middleware(
 
 
 # ── HTTP 路由 ──────────────────────────────────────────────────────────────
+
+# Step 77：日志分析 API 路由
+app.include_router(logs_router)
 
 # ── Step 71 新增：Pairing 配对端点 ──────────────────────────────────────────
 
@@ -2020,8 +2070,8 @@ async def api_config_llm_post(request: Request):
     try:
         from core.config_reload import config_reload_manager
         await config_reload_manager.reload()
-    except Exception:
-        pass
+    except Exception as e:
+        logger.error(f"[config/llm] 热重载失败: {e}")
 
     return {"ok": True}
 
@@ -2068,8 +2118,8 @@ async def api_config_llm_set_primary(request: Request):
     try:
         from core.config_reload import config_reload_manager
         await config_reload_manager.reload()
-    except Exception:
-        pass
+    except Exception as e:
+        logger.error(f"[set_primary] 热重载失败: {e}")
 
     return {"ok": True, "primary_model": target_model.get("model", "")}
 
@@ -2424,3 +2474,43 @@ async def acp_endpoint(request: Request) -> dict:
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=8765)  # 启动 uvicorn 服务器
+
+# ── Step 77：日志实时推送 WebSocket 端点 ───────────────────────────────────
+from fastapi import WebSocket, WebSocketDisconnect
+
+@app.websocket("/ws/logs")
+async def ws_logs(websocket: WebSocket):
+    """
+    日志实时推送 WebSocket 端点
+    客户端连接后，每条新日志立即推送（独立于 /ws 对话频道，互不干扰）
+    """
+    await websocket.accept()
+    broadcaster = get_log_broadcaster()
+    if broadcaster:
+        # 注册客户端
+        broadcaster.add_client(websocket)
+    try:
+        # 保持连接，等待客户端断开
+        while True:
+            # 接收客户端消息（目前忽略，仅保持连接活跃）
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        pass
+    finally:
+        if broadcaster:
+            # 客户端断开后，从广播器中移除
+            broadcaster.remove_client(websocket)
+
+
+@app.on_event("startup")
+async def _inject_loop_to_broadcaster():
+    """
+    在 FastAPI 启动后，将当前事件循环注入到 BroadcastHandler
+    这样 logging 线程可以通过 call_soon_threadsafe 将广播任务投入事件循环
+    """
+    import asyncio
+    loop = asyncio.get_event_loop()
+    broadcaster = get_log_broadcaster()
+    if broadcaster is not None and hasattr(broadcaster, "_handler"):
+        # 注入事件循环，激活实时广播能力
+        broadcaster._handler.set_loop(loop)

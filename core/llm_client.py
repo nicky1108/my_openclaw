@@ -19,7 +19,15 @@ Step 64 新增：
 
 import asyncio
 import json
-import logging
+import logging  # Python 标准日志库
+import time  # 用于计算延迟（毫秒）
+
+# Step 74：结构化日志
+from logging_ import get_logger  # 导入结构化日志获取函数
+
+# 获取 LLM 模块的 logger
+logger = get_logger("llm")
+
 import os
 from datetime import datetime           # 用于 _log_thinking() 记录时间戳
 from pathlib import Path                # 用于 _log_thinking() 构建日志目录路径
@@ -710,8 +718,17 @@ class LLMClient:
             for attempt in range(1, self._max_retries + 1):
                 try:
                     # [Upgrade22 修改] 传入 thinking_params，由 _ProviderClient.chat() 合并进 kwargs
+                    # Step 74：记录 LLM 请求日志
+                    logger.info("llm_request", extra={
+                        "event": "llm_request",
+                        "log_module": "llm",
+                        "session_id": session_id,
+                        "model": provider.cfg.model,
+                    })
+                    _t0 = time.time()  # 记录请求开始时间
                     result = await provider.chat(messages, tools=tools,
                                                  thinking_params=thinking_params if thinking_params else None)
+                    _latency_ms = int((time.time() - _t0) * 1000)  # 计算延迟（毫秒）
 
                     # [Upgrade22 新增] 从 result 里取出 raw response，用 _parse_thinking_response 解析推理内容
                     # _response 是内部字段，消费后删除，不向上层 Agent 暴露
@@ -722,6 +739,17 @@ class LLMClient:
                     if usage:
                         self.total_prompt_tokens += getattr(usage, "prompt_tokens", 0)
                         self.total_completion_tokens += getattr(usage, "completion_tokens", 0)
+                    
+                    # Step 74：记录 LLM 响应日志
+                    logger.info("llm_response", extra={
+                        "event": "llm_response",
+                        "log_module": "llm",
+                        "session_id": session_id,
+                        "model": provider.cfg.model,
+                        "latency_ms": _latency_ms,
+                        "input_tokens": getattr(usage, "prompt_tokens", 0) if usage else 0,
+                        "output_tokens": getattr(usage, "completion_tokens", 0) if usage else 0,
+                    })
 
                     # [Upgrade22 新增] 解析 thinking 内容，用正确的 reply_text 替换 result["content"]
                     # 这样 GLM/MiniMax/SiliconFlow 的推理内容不会混入最终回答
