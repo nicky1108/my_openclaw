@@ -25,7 +25,7 @@ import json                  # 用于把 Python dict 序列化成 JSON 字符串
 import logging               # Upgrade08：日志模块（替代部分 print，输出更规范）
 import os                    # Upgrade05：读取环境变量 OPENCLAW_TOKEN
 from typing import Optional  # Optional[str] = 字符串或 None
-from functools import partial  # Upgrade06：用于偏函数绑定，把 gateway 和 session_id 注入 shell_runner
+import uuid                    # Upgrade06：用于生成审批请求的唯一 ID
 
 from fastapi import WebSocket           # FastAPI 的 WebSocket 连接对象
 from core.session_manager import SessionManager  # 会话管理器（Step 10）
@@ -394,25 +394,13 @@ class Gateway:
         )
         await self._broadcast(session_id, thinking_event.to_dict())  # 用 to_dict()，_broadcast 内部会 json.dumps
 
-        # ── Upgrade06：临时替换 shell_runner 的 handler，注入 gateway 和 session_id ──
-        from tools.shell_runner import execute_shell_handler  # 导入原始 handler
-        # 创建绑定了当前 session_id 和 gateway 的偏函数
-        bound_handler = partial(execute_shell_handler, gateway=self, session_id=session_id)
-        # 临时替换注册表中的 handler（Agent 执行完后会恢复）
-        # ToolRegistry 使用 _tools 存储 handler，不是 _handlers
-        original_handler = self._agent.registry._tools.get("execute_command")
-        # register(name, handler, base_dir, description, parameters)
-        # 注意：description 和 parameters 要用关键字参数传递
-        self._agent.registry.register(
-            name="execute_command",
-            handler=bound_handler,
-            base_dir="",
-            description="执行 shell 命令（支持审批机制）",
-            parameters=[
-                {"name": "command", "type": "string", "description": "要执行的命令"},
-                {"name": "explanation", "type": "string", "description": "命令用途说明（用于审批弹窗）"},
-            ]
-        )
+        # ── Upgrade06 修正：通过 context 注入 gateway 和 session_id ──
+        # run_shell_handler 通过 context 参数获取 gateway，实现弹窗审批
+        self._agent.registry.set_context({
+            "gateway": self,                          # Gateway 实例，供审批弹窗使用
+            "session_key": session_id,                # 当前会话 ID
+            "session_manager": self.session_manager,  # 会话管理器
+        })
 
         try:
             # 执行 Agent 主循环
@@ -485,11 +473,6 @@ class Gateway:
             )
             await self._broadcast(session_id, error_event.to_dict())  # 用 to_dict()，_broadcast 内部会 json.dumps
         finally:
-            # 恢复原始 handler
-            # ToolRegistry 使用 _tools 存储 handler，不是 _handlers
-            if original_handler:
-                self._agent.registry._tools["execute_command"] = original_handler
-
             # ── Upgrade27：主任务处理完成后，清空 in_flight_prompt ─────────────────
             session.in_flight_prompt = None
 
@@ -650,6 +633,13 @@ class Gateway:
 
             # 取 Session 的完整消息历史（含 system prompt + 所有对话历史 + 刚追加的用户消息）
             messages = session.get_messages()
+
+            # 注入 gateway 到 context，供 run_shell_handler 审批弹窗使用
+            self._agent.registry.set_context({
+                "gateway": self,
+                "session_key": session_id,
+                "session_manager": self.session_manager,
+            })
 
             # 调用 Agent 处理这一轮消息
             # on_assistant_message：每当 LLM 返回内容（含中间工具调用轮次）时，写入 Session
@@ -1312,6 +1302,7 @@ class Gateway:
             "channel_id": channel_id,            # 当前渠道标识符
             "session_key": session_key,          # 当前会话 key
             "session_manager": self.session_manager,  # [Upgrade39] 会话管理器，供 session 工具使用
+            "gateway": self,                     # Gateway 实例，供审批弹窗使用
         })
 
         # 如果有渠道专属 System Prompt，追加到 Session 的 system 消息中

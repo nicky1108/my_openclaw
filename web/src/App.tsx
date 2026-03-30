@@ -29,11 +29,16 @@ const NAV_ITEMS = [
 
 // 消息类型定义（从 ChatView 提取，用于状态管理）
 interface ChatMessage {
-  role: "user" | "assistant" | "system" | "tool_call";
+  role: "user" | "assistant" | "system" | "tool_call" | "approval";
   content: string;
   toolName?: string;
   toolArgs?: Record<string, unknown>;
   toolResult?: string;
+  // 审批消息专用字段
+  approvalId?: string;
+  command?: string;
+  explanation?: string;
+  approved?: boolean | null;
 }
 
 // 应用主组件

@@ -52,8 +52,6 @@ DANGEROUS_PATTERNS = [
     r"\beval\b",     # eval 执行字符串作为代码，代码注入
     r"\bexec\b",     # exec 替换当前进程，可能逃逸限制
     r"&&.*rm",       # 链式命令中含 rm，隐藏在后面的删除操作
-    r"\bcurl\b",     # curl 网络请求，可上传数据或下载恶意脚本
-    r"\bwget\b",     # wget 同上
     r"\bnc\b",       # netcat 网络通信，可建立任意连接
 ]
 
@@ -333,14 +331,19 @@ async def trust_command_handler(args: dict, base_dir: str = "") -> str:
 # ── 兼容旧版 run_shell_handler ─────────────────────────────────────────────
 # Upgrade06：保留旧版函数签名，但内部调用新版 execute_shell_handler
 
-async def run_shell_handler(args: dict, base_dir: str) -> str:
+async def run_shell_handler(args: dict, base_dir: str, context: dict = None) -> str:
     """
-    兼容旧版的 shell 命令执行函数（Upgrade06 保留）。
-    内部调用 execute_shell_handler，但返回字符串格式（而非 ToolResult）。
-    用于不需要审批机制的 CLI 模式或旧代码。
+    Shell 命令执行函数，返回字符串格式结果。
+    内部调用 execute_shell_handler，通过 context 获取 gateway 和 session_id。
+    有 gateway 时走弹窗审批流程，无 gateway 时降级到文字提示兜底。
     """
-    # 调用新版 handler，不传 gateway 和 session_id（降级到文字提示模式）
-    result = await execute_shell_handler(args, gateway=None, session_id="")
+    # 从 context 提取 gateway 和 session_id（由 tool_registry 传入）
+    gateway = None
+    session_id = ""
+    if context:
+        gateway = context.get("gateway")
+        session_id = context.get("session_key", "") or context.get("session_id", "")
+    result = await execute_shell_handler(args, gateway=gateway, session_id=session_id)
 
     # 把 ToolResult 转回字符串格式（兼容旧代码）
     if result.success:

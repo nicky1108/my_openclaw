@@ -7,6 +7,43 @@
 
 ---
 
+## [v9.2] - 2026-03-30
+
+### 命令审批流程修复 + 对话流内嵌审批 UI
+
+本次更新修复了 Shell 命令审批机制端到端不通的问题，并将审批交互从弹窗改为对话流内嵌卡片。
+
+### 🐛 Bug 修复
+
+#### 审批流程端到端修通
+- **根因**：`gateway._run_agent` 用 partial 替换 `execute_command` handler，但实际注册的工具名是 `run_shell`，替换从未生效
+- **修复**：改用 `tool_registry` 已有的 context 注入机制，`run_shell_handler` 新增 `context` 参数，从中提取 `gateway` 和 `session_id`
+- **覆盖三条路径**：`_run_agent`（WebSocket）、`send_message`（HTTP）、`handle_channel_message`（渠道）均注入 `gateway` 到 context
+
+#### curl/wget 从危险黑名单移至审批流程
+- `curl` 和 `wget` 不再被 `DANGEROUS_PATTERNS` 直接拒绝
+- 改为走审批流程：用户可选择"允许"或"拒绝"，而非一刀切禁止
+
+### ✨ 改进
+
+#### 审批 UI 改为对话流内嵌
+- 删除遮罩弹窗（`approvalOverlay` + `approvalModal`），改为在消息列表中插入审批卡片
+- 新增 `ApprovalCard` 组件：黄色卡片显示命令说明和代码块，底部"拒绝/允许执行"按钮
+- 点击后按钮消失，卡片变为"已允许执行"或"已拒绝执行"状态
+- 用户无需跳出当前界面，在对话中完成全部操作
+
+#### 新增 SOUL.md
+- Agent 行为准则文件，强制要求 Agent 主动调用工具执行命令，而非给文字说明
+
+### 📁 修改文件
+- `tools/shell_runner.py` — `run_shell_handler` 增加 context 参数；移除 curl/wget 危险模式
+- `gateway/gateway.py` — 移除 partial 方案，三条路径均通过 set_context 注入 gateway
+- `web/src/views/ChatView.tsx` — 新增 ApprovalCard 组件，删除弹窗 UI
+- `web/src/App.tsx` — ChatMessage 类型同步增加 approval 角色
+- `SOUL.md` — 新增 Agent 行为准则
+
+---
+
 ## [v9.1] - 2026-03-29
 
 ### 修复钉钉渠道 + WebUI 发送快捷键优化

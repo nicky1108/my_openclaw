@@ -1,18 +1,25 @@
 // ChatView.tsx — Chat 聊天视图
 // Upgrade43A：基于 WebSocket 的实时聊天界面，含 ToolCallPanel 折叠面板
-// 支持：发送消息、接收 Agent 回复、工具调用可视化、审批弹窗
+// 支持：发送消息、接收 Agent 回复、工具调用可视化、对话流内嵌审批
 
 import { useEffect, useRef, useState } from "react";  // React hooks
 import { fetchSessionHistory } from "../api/gateway";  // 加载历史消息 API
 
 // 消息类型定义：涵盖所有可能的消息角色
 interface ChatMessage {
-  role: "user" | "assistant" | "system" | "tool_call";  // 消息角色
+  role: "user" | "assistant" | "system" | "tool_call" | "approval";  // 消息角色
   content: string;                                        // 消息文本内容
   toolName?: string;                                      // 工具名称（tool_call 类型专用）
   toolArgs?: Record<string, unknown>;                     // 工具参数（tool_call 类型专用）
   toolResult?: string;                                    // 工具执行结果（tool_call 类型专用）
+  // 审批消息专用字段
+  approvalId?: string;
+  command?: string;
+  explanation?: string;
+  approved?: boolean | null;                              // null=待审批, true=已允许, false=已拒绝
 }
+
+
 
 // 组件 Props 接口
 interface Props {
@@ -162,6 +169,16 @@ export default function ChatView({
         // Agent 错误事件
         addMessage("system", `错误：${data.message}`);
         setProcessing(false);
+      } else if (eventType === "approval.request") {
+        // 审批请求：在对话流中插入审批卡片
+        setMessages((prev) => [...prev, {
+          role: "approval",
+          content: `Agent 请求执行命令：${data.command}`,
+          approvalId: data.approval_id as string,
+          command: data.command as string,
+          explanation: data.explanation as string,
+          approved: null, // 待审批状态
+        }]);
       }
     }
 
@@ -197,6 +214,27 @@ export default function ChatView({
 
     setInput("");                                                   // 清空输入框
     setProcessing(true);                                            // 标记处理中
+  }
+
+  // 审批响应：用户点击允许或拒绝
+  function handleApproval(approvalId: string, approved: boolean) {
+    if (!wsRef.current) return;
+    const frame = {
+      type: "req",
+      method: "approval.respond",
+      params: {
+        approval_id: approvalId,
+        approved,
+      },
+      id: crypto.randomUUID(),
+    };
+    wsRef.current.send(JSON.stringify(frame));
+    // 更新该审批消息的状态
+    setMessages((prev) => prev.map((msg) =>
+      msg.role === "approval" && msg.approvalId === approvalId
+        ? { ...msg, approved }
+        : msg
+    ));
   }
 
   // 键盘事件：Ctrl+Enter 发送，Enter 换行
@@ -237,6 +275,19 @@ export default function ChatView({
                 toolName={msg.toolName || "unknown"}
                 args={msg.toolArgs || {}}
                 result={msg.toolResult || ""}
+              />
+            );
+          }
+          // 审批消息使用 ApprovalCard 渲染
+          if (msg.role === "approval") {
+            return (
+              <ApprovalCard
+                key={i}
+                explanation={msg.explanation || ""}
+                command={msg.command || ""}
+                approved={msg.approved}
+                onApprove={() => handleApproval(msg.approvalId!, true)}
+                onDeny={() => handleApproval(msg.approvalId!, false)}
               />
             );
           }
@@ -336,6 +387,69 @@ function ToolCallPanel({
           </pre>
         </div>
       )}
+    </div>
+  );
+}
+
+
+// ApprovalCard — 审批卡片组件
+// 嵌入对话流中，让用户选择允许或拒绝命令执行
+function ApprovalCard({
+  explanation,
+  command,
+  approved,
+  onApprove,
+  onDeny,
+}: {
+  explanation: string;
+  command: string;
+  approved: boolean | null | undefined;
+  onApprove: () => void;
+  onDeny: () => void;
+}) {
+  // 已处理状态：显示结果
+  if (approved === true) {
+    return (
+      <div style={styles.approvalCard}>
+        <div style={styles.approvalHeader}>
+          <span style={styles.approvalIcon}>✓</span>
+          <span style={styles.approvalTitle}>已允许执行</span>
+        </div>
+        <div style={styles.approvalCommandText}>{command}</div>
+      </div>
+    );
+  }
+  if (approved === false) {
+    return (
+      <div style={styles.approvalCard}>
+        <div style={styles.approvalHeader}>
+          <span style={{ ...styles.approvalIcon, color: "#ef4444" }}>✗</span>
+          <span style={styles.approvalTitle}>已拒绝执行</span>
+        </div>
+        <div style={styles.approvalCommandText}>{command}</div>
+      </div>
+    );
+  }
+
+  // 待审批状态：显示按钮
+  return (
+    <div style={styles.approvalCard}>
+      <div style={styles.approvalHeader}>
+        <span style={{ ...styles.approvalIcon, color: "#f59e0b" }}>⚠</span>
+        <span style={styles.approvalTitle}>命令需要审批</span>
+      </div>
+      <div style={styles.approvalDesc}>{explanation}</div>
+      <div style={styles.approvalCommandBox}>
+        <code style={styles.approvalCode}>{command}</code>
+      </div>
+      <div style={styles.approvalActions}>
+        <button style={styles.approvalDenyBtn} onClick={onDeny}>
+          拒绝
+        </button>
+        <button style={styles.approvalAllowBtn} onClick={onApprove}>
+          允许执行
+        </button>
+      </div>
     </div>
   );
 }
@@ -484,5 +598,83 @@ const styles: Record<string, React.CSSProperties> = {
     fontFamily: "monospace",                  // 等宽字体
     whiteSpace: "pre-wrap" as const,          // 保留换行和空格
     wordBreak: "break-all" as const,          // 长字符串换行
+  },
+
+  // 审批卡片样式（嵌入对话流）
+  approvalCard: {
+    margin: "12px 16px",
+    padding: "16px",
+    backgroundColor: "#fefce8",               // 浅黄色背景
+    border: "1px solid #fbbf24",              // 黄色边框
+    borderRadius: "12px",                     // 圆角
+  },
+  approvalHeader: {
+    display: "flex",
+    alignItems: "center",
+    gap: "8px",
+    marginBottom: "12px",
+  },
+  approvalIcon: {
+    fontSize: "18px",
+    color: "#f59e0b",                         // 黄色图标
+  },
+  approvalTitle: {
+    fontSize: "15px",
+    fontWeight: 600,
+    color: "#92400e",                         // 深棕色标题
+  },
+  approvalDesc: {
+    fontSize: "14px",
+    color: "#78350f",
+    marginBottom: "12px",
+    lineHeight: "1.5",
+  },
+  approvalCommandBox: {
+    backgroundColor: "#1e1e1e",
+    color: "#e5e7eb",
+    padding: "12px 16px",
+    borderRadius: "8px",
+    marginBottom: "16px",
+    overflowX: "auto" as const,
+  },
+  approvalCode: {
+    fontSize: "13px",
+    fontFamily: "monospace",
+    whiteSpace: "pre-wrap" as const,
+    wordBreak: "break-all" as const,
+  },
+  approvalCommandText: {
+    fontSize: "13px",
+    fontFamily: "monospace",
+    color: "#78350f",
+    marginTop: "8px",
+    padding: "8px 12px",
+    backgroundColor: "#fef3c7",
+    borderRadius: "6px",
+  },
+  approvalActions: {
+    display: "flex",
+    justifyContent: "flex-end",
+    gap: "12px",
+  },
+  approvalDenyBtn: {
+    padding: "8px 20px",
+    borderRadius: "8px",
+    border: "1px solid #d1d5db",
+    backgroundColor: "#fff",
+    color: "#374151",
+    fontSize: "14px",
+    cursor: "pointer",
+    fontWeight: 500,
+  },
+  approvalAllowBtn: {
+    padding: "8px 20px",
+    borderRadius: "8px",
+    border: "none",
+    backgroundColor: "#16a34a",               // 绿色按钮
+    color: "#fff",
+    fontSize: "14px",
+    cursor: "pointer",
+    fontWeight: 500,
   },
 };
