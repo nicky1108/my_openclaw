@@ -83,6 +83,11 @@ from tools.session_tools import SKILL_HANDLERS as session_handlers, SKILL_TOOL_S
 from tools.message_tools import SKILL_HANDLERS as message_handlers, SKILL_TOOL_SCHEMAS as message_schemas   # Upgrade40：主动发消息工具
 from tools.agents_tools import SKILL_HANDLERS as agents_handlers, SKILL_TOOL_SCHEMAS as agents_schemas     # Upgrade41：agents_list 工具
 from tools.skill_tools import SKILL_HANDLERS as skill_inst_handlers, SKILL_TOOL_SCHEMAS as skill_inst_schemas  # Upgrade42：skill_install 工具
+# 新增工具（对标 OpenClaw 官方）
+from tools.process_tools import SKILL_HANDLERS as process_handlers, SKILL_TOOL_SCHEMAS as process_schemas       # process：后台进程管理
+from tools.code_execution import SKILL_HANDLERS as code_exec_handlers, SKILL_TOOL_SCHEMAS as code_exec_schemas  # code_execution：沙盒 Python
+from tools.image_generate import SKILL_HANDLERS as image_gen_handlers, SKILL_TOOL_SCHEMAS as image_gen_schemas  # image_generate：AI 图像生成
+from tools.gateway_tools import SKILL_HANDLERS as gateway_handlers, SKILL_TOOL_SCHEMAS as gateway_schemas       # gateway：服务管理
 from core.cron_manager import cron_manager                                                                 # Upgrade20：定时任务管理器（全局单例）
 from core.hooks import hook_registry                                                                       # Upgrade25：Hooks 事件体系
 from core.builtin_hooks import register_builtin_hooks                                                      # Upgrade25：内置示例 hook
@@ -380,6 +385,34 @@ def build_registry() -> ToolRegistry:
     except ImportError as e:
         # TTS 依赖未安装时优雅降级
         logger.warning(f"[Skill] tts 工具加载失败: {e}")
+
+    # ── 新增：注册 process（后台进程管理）工具 ───────────────────────────────
+    for proc_schema in process_schemas:
+        proc_tool_name = proc_schema["name"]
+        proc_handler = process_handlers[proc_tool_name]
+        _register_from_schema(proc_tool_name, proc_handler, [proc_schema])
+    logger.info(f"[Tool] process 工具已注册（{len(process_schemas)} 个）")
+
+    # ── 新增：注册 code_execution（沙盒 Python）工具 ─────────────────────────
+    for code_schema in code_exec_schemas:
+        code_tool_name = code_schema["name"]
+        code_handler = code_exec_handlers[code_tool_name]
+        _register_from_schema(code_tool_name, code_handler, [code_schema])
+    logger.info(f"[Tool] code_execution 工具已注册（{len(code_exec_schemas)} 个）")
+
+    # ── 新增：注册 image_generate（AI 图像生成）工具 ─────────────────────────
+    for img_schema in image_gen_schemas:
+        img_tool_name = img_schema["name"]
+        img_handler = image_gen_handlers[img_tool_name]
+        _register_from_schema(img_tool_name, img_handler, [img_schema])
+    logger.info(f"[Tool] image_generate 工具已注册（{len(image_gen_schemas)} 个）")
+
+    # ── 新增：注册 gateway（服务管理）工具 ───────────────────────────────────
+    for gw_schema in gateway_schemas:
+        gw_tool_name = gw_schema["name"]
+        gw_handler = gateway_handlers[gw_tool_name]
+        _register_from_schema(gw_tool_name, gw_handler, [gw_schema])
+    logger.info(f"[Tool] gateway 工具已注册（{len(gateway_schemas)} 个）")
 
     return registry
 

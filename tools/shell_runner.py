@@ -213,19 +213,44 @@ async def execute_shell_handler(
     background: bool = bool(params.get("background", False))
     if background:
         import subprocess as _subprocess  # 延迟导入，仅后台模式时使用
+        import tempfile as _tempfile  # 用于创建输出重定向文件
+
+        # 创建临时文件用于捕获 stdout/stderr（供 process_output 读取）
+        stdout_file = _tempfile.NamedTemporaryFile(mode='w', suffix='.stdout', delete=False)
+        stderr_file = _tempfile.NamedTemporaryFile(mode='w', suffix='.stderr', delete=False)
+        stdout_path = stdout_file.name
+        stderr_path = stderr_file.name
+        stdout_file.close()
+        stderr_file.close()
+
         # Popen 创建子进程但不等待结束，适合需要在后台长期运行的命令
         # shell=True：让 shell 解析命令，兼容复杂命令语法（后台模式可接受此风险）
         proc_bg = _subprocess.Popen(
             command,
             shell=True,                   # 后台运行用 shell=True，兼容复杂命令
             cwd=resolved_cwd,             # 指定工作目录（None 表示继承当前目录）
-            stdout=_subprocess.DEVNULL,   # 后台进程丢弃 stdout，不需要捕获
-            stderr=_subprocess.DEVNULL,   # 后台进程丢弃 stderr，不需要捕获
+            stdout=open(stdout_path, 'wb'),  # 重定向到临时文件
+            stderr=open(stderr_path, 'wb'),  # 重定向到临时文件
         )
         logger.info(f"[shell_runner] 后台进程已启动，PID={proc_bg.pid}，命令={command!r}")
+
+        # 记录到全局进程追踪字典（供 process_tools 使用）
+        try:
+            from tools.process_tools import PROCESSES
+            PROCESSES[proc_bg.pid] = {
+                "command": command,
+                "process": proc_bg,
+                "stdout_file": stdout_path,
+                "stderr_file": stderr_path,
+                "start_time": time.time() if 'time' in dir() else __import__('time').time(),
+            }
+            logger.debug(f"[shell_runner] 已追踪后台进程 PID={proc_bg.pid}")
+        except ImportError:
+            logger.warning("[shell_runner] 无法导入 process_tools，进程将不被追踪")
+
         return ToolResult(
             success=True,
-            data=f"后台进程已启动，PID={proc_bg.pid}，命令：{command}"
+            data=f"后台进程已启动，PID={proc_bg.pid}，命令：{command}\n可使用 process_output(pid={proc_bg.pid}) 查看输出，process_kill(pid={proc_bg.pid}) 终止进程"
         )
 
     try:

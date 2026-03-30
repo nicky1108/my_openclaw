@@ -20,9 +20,13 @@ __pycache__/
 # 数据目录（运行时生成）
 data/sessions/
 data/memory/
+data/memory_sessions/
 data/logs/
 data/message_logs/
 data/thinking_logs/
+data/rss_cache/
+data/rss_subscriptions.json
+data/memory_store.json
 .openclaw-sessions/
 .openclaw-memory.json
 memory/

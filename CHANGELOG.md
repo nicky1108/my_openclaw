@@ -7,6 +7,75 @@
 
 ---
 
+## [v10.1] - 2026-03-30
+
+### Skills 扩展包 - 新增 15 个 Skills，约 80 个工具
+
+本次更新大幅扩展了 Skills 生态，新增 15 个高质量 Skills，涵盖系统管理、AI 服务集成、笔记管理、语音处理等多个领域。
+
+### ✨ 新增 Skills
+
+#### 第一批：系统工具类（5 个）
+
+| Skill | 工具数 | 功能描述 |
+|-------|--------|----------|
+| **healthcheck** | 3 | 系统健康检查，监控磁盘/内存/CPU/网络/服务状态 |
+| **session-logs** | 4 | 历史会话搜索，检索 data/sessions/ 下的对话记录 |
+| **tmux** | 6 | 终端会话管理，创建/发送命令/捕获输出/关闭会话 |
+| **gemini** | 4 | Google Gemini API 集成，支持对话和内容生成 |
+| **model-usage** | 5 | 模型使用追踪，统计 token 消耗和成本估算 |
+
+#### 第二批：macOS 原生应用（5 个）
+
+| Skill | 工具数 | 功能描述 |
+|-------|--------|----------|
+| **obsidian** | 6 | Obsidian 笔记管理，搜索/读取/创建/更新 Markdown 文件 |
+| **apple-notes** | 6 | Apple 备忘录操作，通过 AppleScript 管理系统备忘录 |
+| **apple-reminders** | 5 | Apple 提醒事项，创建/完成/删除提醒 |
+| **things-mac** | 6 | Things 3 任务管理，通过 URL Scheme 操作项目和任务 |
+| **raycast** | 6 | Raycast 快捷操作，执行命令/窗口管理/剪贴板操作 |
+
+#### 第三批：AI 服务与文档工具（5 个）
+
+| Skill | 工具数 | 功能描述 |
+|-------|--------|----------|
+| **sag** | 5 | ElevenLabs 语音合成，高质量 AI 语音生成 |
+| **openai-whisper-api** | 4 | OpenAI Whisper 语音识别，音频转文字 |
+| **blogwatcher** | 6 | RSS 订阅监控，订阅/获取/搜索文章 |
+| **nano-pdf** | 6 | PDF 文件操作，读取/提取/合并/拆分/搜索 |
+| **memory** | 8 | 记忆管理，持久化存储用户偏好和重要信息 |
+
+### 📊 统计数据
+
+| 指标 | v10.0 | v10.1 | 变化 |
+|------|-------|-------|------|
+| Skills 总数 | 7 | 27 | +20 |
+| 可用 Skills | 3 | 24 | +21 |
+| Skill 工具数 | ~10 | ~80 | +70 |
+| 内置工具数 | 40 | 40 | - |
+| **总工具数** | ~50 | ~120 | **+70** |
+
+### 🔧 技术改进
+
+- 所有 Skills 使用统一的 YAML front matter 格式
+- SKILL_TOOL_SCHEMAS 采用标准 JSON Schema 格式 (properties/required)
+- 新增环境变量支持：
+  - `GEMINI_API_KEY` - Gemini API 密钥
+  - `ELEVENLABS_API_KEY` - ElevenLabs API 密钥
+  - `OBSIDIAN_VAULT_PATH` - Obsidian vault 路径
+  - `NOTION_API_KEY` - Notion API 密钥
+
+### 📝 依赖说明
+
+新增 Skills 的可选依赖：
+- `pip install google-generativeai` - Gemini Skill
+- `pip install elevenlabs` - ElevenLabs TTS
+- `pip install openai` - OpenAI Whisper
+- `pip install feedparser` - RSS 订阅
+- `pip install pymupdf` - PDF 操作
+
+---
+
 ## [v10.0] - 2026-03-30
 
 ### 多媒体理解 + TTS语音输出 + 日志分析Web UI
