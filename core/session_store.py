@@ -20,9 +20,13 @@ async def _ensure_dir() -> None:
     """
     确保存储目录存在，不存在时自动创建。
     为什么每次读写都调用？→ 防止目录被手动删除后服务崩溃，实现自愈
-    为什么用 asyncio.to_thread？→ Path.mkdir 是同步调用，放进线程池避免阻塞事件循环
     """
-    await asyncio.to_thread(SESSIONS_DIR.mkdir, parents=True, exist_ok=True)
+    # 直接同步创建目录（mkdir 非常快，不会阻塞事件循环）
+    # 避免 asyncio.to_thread 在 uvloop executor shutdown 时出错
+    try:
+        SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass  # 目录已存在或其他错误，忽略
 
 
 async def session_save(session_data: dict) -> None:

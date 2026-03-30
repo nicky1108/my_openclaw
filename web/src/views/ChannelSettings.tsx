@@ -39,9 +39,8 @@ const CHANNEL_DEFS: Record<string, { name: string; emoji: string; fields: FieldD
     name: "钉钉",
     emoji: "📎",
     fields: [
-      { key: "app_key", label: "AppKey", required: true, isSecret: false, placeholder: "钉钉应用 AppKey" },
-      { key: "app_secret", label: "AppSecret", required: true, isSecret: true, placeholder: "钉钉应用 AppSecret" },
-      { key: "agent_id", label: "AgentID", required: true, isSecret: false, placeholder: "钉钉应用 AgentID" },
+      { key: "client_id", label: "Client ID (AppKey)", required: true, isSecret: false, placeholder: "钉钉应用 AppKey（如 dingxxxxxxx）" },
+      { key: "client_secret", label: "Client Secret (AppSecret)", required: true, isSecret: true, placeholder: "钉钉应用 AppSecret" },
     ],
   },
   qq_bot: {

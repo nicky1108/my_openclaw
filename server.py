@@ -2192,21 +2192,45 @@ def _mask_api_key(key: str) -> str:
 async def api_config_channels_get():
     """
     Upgrade43D 新增：读取 Channel 配置。
-    敏感字段（secret/token/key）脱敏处理。
+    合并 config.json 和 channels.yaml 的渠道配置，敏感字段脱敏处理。
     """
     config = _load_config_json()
-    channels = config.get("channels", {})
+    channels = dict(config.get("channels", {}))
+
+    # 从 channels.yaml 读取连接参数，合并到各渠道配置中
+    try:
+        import yaml
+        channels_yaml_path = Path("channels.yaml")
+        if channels_yaml_path.exists():
+            with open(channels_yaml_path, "r", encoding="utf-8") as f:
+                yaml_data = yaml.safe_load(f) or {}
+            for ch in yaml_data.get("channels", []):
+                ch_type = ch.get("type", "")
+                if not ch_type:
+                    continue
+                params = ch.get("params", {})
+                enabled = ch.get("enabled", True)
+                # 合并到 channels dict（yaml 的 params 补充进去）
+                if ch_type not in channels:
+                    channels[ch_type] = {}
+                channels[ch_type].update(params)
+                channels[ch_type]["enabled"] = enabled
+                if ch.get("name"):
+                    channels[ch_type]["channel_name"] = ch["name"]
+    except Exception as e:
+        logger.warning(f"[api_config_channels] 读取 channels.yaml 失败: {e}")
 
     # 定义需要脱敏的字段
-    sensitive_fields = {"app_secret", "secret", "token", "app_token", "bot_token", 
-                       "api_key", "encoding_aes_key", "encrypt_key", "app_key"}
+    sensitive_fields = {"app_secret", "secret", "token", "app_token", "bot_token",
+                       "api_key", "encoding_aes_key", "encrypt_key", "app_key",
+                       "client_secret"}
 
     result = {}
     for channel_name, channel_conf in channels.items():
         if not isinstance(channel_conf, dict):
             result[channel_name] = channel_conf
             continue
-            
+
         sanitized = {}
         for k, v in channel_conf.items():
             if k in sensitive_fields and isinstance(v, str) and len(v) > 4:
@@ -2222,31 +2246,81 @@ async def api_config_channels_get():
 async def api_config_channels_post(request: Request):
     """
     Upgrade43D 新增：更新指定渠道配置。
+    连接参数（client_id/client_secret 等）写入 channels.yaml，
+    行为参数（ack_reaction/response_prefix 等）写入 config.json。
     脱敏值（包含 ****）的字段保留原始值。
     """
     body = await request.json()
     channel_name = body.get("channel", "")
     new_params = body.get("params", {})
-    
+
     if not channel_name:
         return {"error": "channel 字段不能为空"}, 400
 
-    config = _load_config_json()
-    
-    # 获取原配置
-    old_channel = config.get("channels", {}).get(channel_name, {})
+    # 连接参数字段（写入 channels.yaml）
+    connection_fields = {"client_id", "client_secret", "app_key", "app_secret",
+                        "bot_token", "app_id", "app_token", "agent_id",
+                        "verification_token", "encrypt_key", "encoding_aes_key", "token"}
 
-    # 处理脱敏字段
+    # 分离连接参数和行为参数
+    conn_params = {}
+    behavior_params = {}
     for k, v in new_params.items():
+        if k in connection_fields:
+            conn_params[k] = v
+        else:
+            behavior_params[k] = v
+
+    # 处理脱敏字段：从原始配置恢复被 **** 替代的值
+    import yaml
+    channels_yaml_path = Path("channels.yaml")
+    old_yaml_params = {}
+    yaml_data = {}
+    if channels_yaml_path.exists():
+        with open(channels_yaml_path, "r", encoding="utf-8") as f:
+            yaml_data = yaml.safe_load(f) or {}
+        for ch in yaml_data.get("channels", []):
+            if ch.get("type") == channel_name:
+                old_yaml_params = ch.get("params", {})
+                break
+
+    config = _load_config_json()
+    old_config_channel = config.get("channels", {}).get(channel_name, {})
+
+    for k, v in conn_params.items():
         if isinstance(v, str) and "****" in v:
-            new_params[k] = old_channel.get(k, "")
+            conn_params[k] = old_yaml_params.get(k, "")
 
-    # 更新配置
-    if "channels" not in config:
-        config["channels"] = {}
-    config["channels"][channel_name] = new_params
+    for k, v in behavior_params.items():
+        if isinstance(v, str) and "****" in v:
+            behavior_params[k] = old_config_channel.get(k, "")
 
-    _save_config_json(config)
+    # 写入 channels.yaml（更新对应渠道的 params）
+    if conn_params:
+        channel_found = False
+        for ch in yaml_data.get("channels", []):
+            if ch.get("type") == channel_name:
+                ch.setdefault("params", {}).update(conn_params)
+                channel_found = True
+                break
+        if not channel_found:
+            yaml_data.setdefault("channels", []).append({
+                "type": channel_name,
+                "name": channel_name,
+                "enabled": True,
+                "params": conn_params,
+            })
+        with open(channels_yaml_path, "w", encoding="utf-8") as f:
+            yaml.dump(yaml_data, f, allow_unicode=True, default_flow_style=False)
+
+    # 写入 config.json（行为参数）
+    if behavior_params:
+        if "channels" not in config:
+            config["channels"] = {}
+        if channel_name not in config["channels"]:
+            config["channels"][channel_name] = {}
+        config["channels"][channel_name].update(behavior_params)
+        _save_config_json(config)
 
     # 触发渠道热重载（如果可用）
     try:

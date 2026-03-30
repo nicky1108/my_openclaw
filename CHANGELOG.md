@@ -7,6 +7,52 @@
 
 ---
 
+## [v9.1] - 2026-03-29
+
+### 修复钉钉渠道 + WebUI 发送快捷键优化
+
+v9.1 修复了钉钉渠道无法使用的问题，并优化了输入体验。
+
+---
+
+### 🐛 Bug 修复
+
+#### 钉钉渠道修复
+| 问题 | 根因 | 修复 |
+|------|------|------|
+| WebUI 渠道配置详情不显示 | API 只读 config.json，未读 channels.yaml | 合并两个配置源返回 |
+| 前端字段不匹配 | `app_key`/`agent_id` vs 实际的 `client_id`/`client_secret` | 修正字段定义 |
+| 钉钉 Stream 崩溃 | `websockets==16.0` 与 `dingtalk-stream` 不兼容 | 降级到 `websockets<15` |
+| session 保存错误 | `asyncio.to_thread` 在 uvloop 下 executor shutdown | 改为同步 mkdir |
+
+#### 其他修复
+| 问题 | 修复 |
+|------|------|
+| 输入法回车误发送 | Enter 改为换行，Ctrl/Cmd+Enter 发送 |
+
+---
+
+### 🔄 改进
+
+| 改进项 | 描述 |
+|------|------|
+| 渠道配置 API | GET 合并 channels.yaml + config.json，POST 分离写入 |
+| 错误排查文档 | 新增钉钉渠道修复记录 |
+
+---
+
+### 📁 修改文件
+
+```
+server.py                 # 渠道配置 API 合并 channels.yaml
+web/src/views/ChannelSettings.tsx  # 钉钉字段修正 + 发送快捷键改为 Ctrl+Enter
+core/session_store.py     # _ensure_dir 改为同步 mkdir
+错误排查.md                # 新增钉钉渠道修复记录
+requirements.txt 或环境    # 降级 websockets<15
+```
+
+---
+
 ## [v9.0] - 2026-03-29
 
 ### 🚀 重大更新：对话体验增强 + Skill 智能搜索安装 + 用量追踪
