@@ -85,27 +85,39 @@ CANCEL_TASK_SCHEMA = {
 
 # ── 工具函数实现 ───────────────────────────────────────────────────────────────
 # 每个函数对应一个工具，参数与 schema 中定义的 properties 对应
+# 框架约定：handler(args: dict, base_dir: str, context: dict) -> str
 # context 参数由 ToolRegistry 框架注入，包含渠道/用户等上下文信息
 
 async def schedule_task(
-    task_id: str,
-    description: str,
-    schedule: str,
-    channel_id: str = "terminal",
-    user_id: str = "local",
+    args: dict,
+    base_dir: str = "",
     context: dict[str, Any] = None,
 ) -> str:
     """注册定时任务，调用 CronManager 的 add_task 方法"""
+    task_id = args.get("task_id", "")
+    description = args.get("description", "")
+    schedule = args.get("schedule", "")
+    channel_id = args.get("channel_id", "terminal")
+    user_id = args.get("user_id", "local")
     return cron_manager.add_task(task_id, description, schedule, channel_id, user_id)
 
 
-async def list_tasks(context: dict[str, Any] = None) -> str:
+async def list_tasks(
+    args: dict = None,
+    base_dir: str = "",
+    context: dict[str, Any] = None,
+) -> str:
     """列出所有定时任务，调用 CronManager 的 list_tasks 方法"""
     return cron_manager.list_tasks()
 
 
-async def cancel_task(task_id: str, context: dict[str, Any] = None) -> str:
+async def cancel_task(
+    args: dict,
+    base_dir: str = "",
+    context: dict[str, Any] = None,
+) -> str:
     """取消定时任务，调用 CronManager 的 cancel_task 方法"""
+    task_id = args.get("task_id", "")
     return cron_manager.cancel_task(task_id)
 
 

@@ -141,11 +141,12 @@ class CronManager:
             kwargs = job.kwargs or {}                  # 获取 job 的关键字参数
             desc = kwargs.get("description", "（无描述）")  # 取任务描述
             channel = kwargs.get("channel_id", "unknown")  # 取渠道 ID
-            next_run = job.next_run_time               # 下次执行时间（datetime 或 None）
+            # 使用 getattr 避免 APScheduler 版本差异导致的属性访问问题
+            next_run = getattr(job, 'next_run_time', None)
             # 格式化下次执行时间为可读字符串
-            next_run_str = next_run.strftime("%Y-%m-%d %H:%M:%S") if next_run else "未知"
+            next_run_str = next_run.strftime("%Y-%m-%d %H:%M:%S") if next_run else "未启动"
             lines.append(f"  [{job.id}]")              # 任务 ID
-            lines.append(f"    描述：{desc[:80]}...")   # 描述截断到 80 字符
+            lines.append(f"    描述：{desc[:80]}{'...' if len(desc) > 80 else ''}")   # 描述截断到 80 字符
             lines.append(f"    渠道：{channel}")        # 目标渠道
             lines.append(f"    下次执行：{next_run_str}")  # 下次触发时间
             lines.append("")                           # 空行分隔
