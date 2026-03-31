@@ -2025,7 +2025,7 @@ async def api_config_llm_get():
             "id": "primary",
             "provider": primary.get("provider", ""),
             "model_name": primary.get("model", ""),
-            "api_key": _mask_api_key(os.environ.get(primary.get("api_key_env", ""), "")),
+            "api_key": _mask_api_key(_resolve_api_key(primary)),
             "base_url": primary.get("base_url", "")
         }
         result["models"].append(model_data)
@@ -2036,7 +2036,7 @@ async def api_config_llm_get():
             "id": f"fallback_{i}",
             "provider": fb.get("provider", ""),
             "model_name": fb.get("model", ""),
-            "api_key": _mask_api_key(os.environ.get(fb.get("api_key_env", ""), "")),
+            "api_key": _mask_api_key(_resolve_api_key(fb)),
             "base_url": fb.get("base_url", "")
         }
         result["models"].append(model_data)
@@ -2069,25 +2069,25 @@ async def api_config_llm_post(request: Request):
         model_id = model.get("id", "")
         api_key = model.get("api_key", "")
         
-        # 如果是脱敏值，从环境变量恢复原值
+        # 如果是脱敏值，从原配置恢复原始 key
         if "****" in api_key:
-            # 从原配置中查找对应的环境变量名
             old_llm = config.get("llm", {})
             if model_id == "primary":
-                env_var = old_llm.get("primary", {}).get("api_key_env", "")
+                api_key = _resolve_api_key(old_llm.get("primary", {}))
             else:
                 idx = int(model_id.split("_")[1]) if "_" in model_id else 0
-                env_var = old_llm.get("fallbacks", [{}])[idx].get("api_key_env", "") if idx < len(old_llm.get("fallbacks", [])) else ""
-            api_key = os.environ.get(env_var, "") if env_var else ""
+                fallbacks = old_llm.get("fallbacks", [])
+                api_key = _resolve_api_key(fallbacks[idx]) if idx < len(fallbacks) else ""
 
         model_config = {
             "provider": model.get("provider", ""),
             "model": model.get("model_name", ""),
             "base_url": model.get("base_url", ""),
-            "api_key_env": f"API_KEY_{model_id.upper()}"  # 生成环境变量名
+            "api_key_env": f"API_KEY_{model_id.upper()}",
+            "api_keys": [api_key] if api_key else [],  # 持久化到 config.json
         }
 
-        # 设置环境变量
+        # 设置环境变量（运行时兼容）
         if api_key:
             os.environ[model_config["api_key_env"]] = api_key
 
@@ -2184,9 +2184,8 @@ async def api_config_llm_test(request: Request):
     if not target_model:
         return {"ok": False, "error": f"模型 {model_id} 未找到"}
 
-    # 获取 API Key
-    api_key_env = target_model.get("api_key_env", "")
-    api_key = os.environ.get(api_key_env, "")
+    # 获取 API Key（优先级：api_keys > api_keys_env > api_key_env）
+    api_key = _resolve_api_key(target_model)
     if not api_key:
         return {"ok": False, "error": "API Key 未配置"}
 
@@ -2269,6 +2268,28 @@ def _mask_api_key(key: str) -> str:
     if len(key) <= 8:
         return "****"
     return key[:8] + "****"
+
+
+def _resolve_api_key(model_cfg: dict) -> str:
+    """从模型配置中解析 API Key，优先级：api_keys > api_keys_env > api_key_env"""
+    # 优先级 1：直接配置的 key 列表
+    api_keys = model_cfg.get("api_keys", [])
+    if api_keys and isinstance(api_keys, list):
+        for k in api_keys:
+            if k:
+                return k
+    # 优先级 2：多环境变量名
+    for env_name in model_cfg.get("api_keys_env", []):
+        val = os.environ.get(env_name, "")
+        if val:
+            return val
+    # 优先级 3：单环境变量名（向后兼容）
+    env_name = model_cfg.get("api_key_env", "")
+    if env_name:
+        val = os.environ.get(env_name, "")
+        if val:
+            return val
+    return ""
 
 
 @app.get("/api/config/channels")
@@ -2448,8 +2469,16 @@ async def api_setup_save(request: Request):
         except Exception:
             pass                                     # 解析失败时使用空字典
 
-    # 写入 api_key（用户在向导中填写的）
-    config["api_key"] = api_key
+    # 写入 api_key 到 llm.primary.api_keys 列表（系统实际读取的位置）
+    if "llm" not in config:
+        config["llm"] = {}
+    if "primary" not in config["llm"]:
+        config["llm"]["primary"] = {}
+    config["llm"]["primary"]["api_keys"] = [api_key]
+    # 同时设置运行时环境变量，便于当前进程立即生效
+    api_key_env = config["llm"]["primary"].get("api_key_env", "")
+    if api_key_env:
+        os.environ[api_key_env] = api_key
 
     # 写回配置文件（格式化 JSON，方便人工编辑）
     config_file.write_text(

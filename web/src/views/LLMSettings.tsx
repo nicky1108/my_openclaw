@@ -50,6 +50,10 @@ export default function LLMSettings() {
   // 操作提示
   const [toast, setToast] = useState("");
 
+  // API Key 编辑状态
+  const [editingKeyId, setEditingKeyId] = useState<string | null>(null);
+  const [editingKeyValue, setEditingKeyValue] = useState("");
+
   // 加载 LLM 配置
   useEffect(() => {
     loadConfig();
@@ -131,6 +135,27 @@ export default function LLMSettings() {
     }
   }
 
+  // 保存编辑后的 API Key
+  async function handleSaveApiKey(model_id: string) {
+    if (!editingKeyValue.trim()) {
+      showToast("API Key 不能为空");
+      return;
+    }
+    const updatedModels = llmConfig.models.map((m) =>
+      m.id === model_id ? { ...m, api_key: editingKeyValue } : m
+    );
+    const updated = { ...llmConfig, models: updatedModels };
+    try {
+      await saveLLMConfig(updated);
+      await loadConfig();
+      setEditingKeyId(null);
+      setEditingKeyValue("");
+      showToast("API Key 已更新");
+    } catch {
+      showToast("更新失败");
+    }
+  }
+
   // 短暂显示 Toast 提示
   function showToast(msg: string) {
     setToast(msg);
@@ -194,7 +219,41 @@ export default function LLMSettings() {
               <div style={styles.modelInfo}>
                 模型：{model.model_name}
                 <span style={styles.infoSeparator}> | </span>
-                Key：{model.api_key}
+                {editingKeyId === model.id ? (
+                  <span style={styles.editKeyRow}>
+                    Key：
+                    <input
+                      type="password"
+                      style={styles.editKeyInput}
+                      placeholder="输入新的 API Key"
+                      value={editingKeyValue}
+                      onChange={(e) => setEditingKeyValue(e.target.value)}
+                      autoFocus
+                    />
+                    <button
+                      style={{...styles.editKeyActionBtn, ...styles.editKeySaveBtn}}
+                      onClick={() => handleSaveApiKey(model.id)}
+                    >
+                      保存
+                    </button>
+                    <button
+                      style={{...styles.editKeyActionBtn, ...styles.editKeyCancelBtn}}
+                      onClick={() => { setEditingKeyId(null); setEditingKeyValue(""); }}
+                    >
+                      取消
+                    </button>
+                  </span>
+                ) : (
+                  <span>
+                    Key：{model.api_key || "未配置"}
+                    <button
+                      style={styles.editKeyBtn}
+                      onClick={() => { setEditingKeyId(model.id); setEditingKeyValue(""); }}
+                    >
+                      编辑
+                    </button>
+                  </span>
+                )}
                 {model.base_url && (
                   <>
                     <span style={styles.infoSeparator}> | </span>
@@ -413,6 +472,45 @@ const styles: Record<string, React.CSSProperties> = {
   infoSeparator: {
     color: "#d1d5db",
     margin: "0 4px",
+  },
+  editKeyBtn: {
+    marginLeft: "8px",
+    padding: "2px 8px",
+    fontSize: "12px",
+    color: "#3b82f6",
+    backgroundColor: "transparent",
+    border: "1px solid #3b82f6",
+    borderRadius: "4px",
+    cursor: "pointer",
+  },
+  editKeyRow: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: "6px",
+  },
+  editKeyInput: {
+    padding: "4px 8px",
+    fontSize: "13px",
+    border: "1px solid #d1d5db",
+    borderRadius: "4px",
+    width: "200px",
+    boxSizing: "border-box" as const,
+  },
+  editKeyActionBtn: {
+    padding: "3px 10px",
+    fontSize: "12px",
+    borderRadius: "4px",
+    border: "none",
+    cursor: "pointer",
+    fontWeight: "500",
+  },
+  editKeySaveBtn: {
+    backgroundColor: "#3b82f6",
+    color: "#ffffff",
+  },
+  editKeyCancelBtn: {
+    backgroundColor: "#f3f4f6",
+    color: "#4b5563",
   },
   testResult: {
     fontSize: "13px",
