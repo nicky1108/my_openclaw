@@ -38,12 +38,22 @@ def is_setup_complete(config_path: str = "config.json") -> bool:
     if not primary:
         return False                       # 没有主模型配置，需要向导
 
-    # 检查 API Key：从 api_key_env 指定的环境变量中读取
-    api_key_env = primary.get("api_key_env", "")  # 获取环境变量名
-    api_key = os.environ.get(api_key_env, "") if api_key_env else ""  # 读取环境变量
-    # 也支持直接写在 config 中的 api_key 字段
+    # 检查 API Key：优先级 api_keys > api_key_env > api_key
+    api_key = ""
+    # 优先级 1：api_keys 列表（直接配置的 key）
+    api_keys = primary.get("api_keys", [])
+    if api_keys and isinstance(api_keys, list):
+        for k in api_keys:
+            if k:
+                api_key = k
+                break
+    # 优先级 2：api_key_env 环境变量
     if not api_key:
-        api_key = primary.get("api_key", "")  # 回退到 api_key 字段
+        api_key_env = primary.get("api_key_env", "")
+        api_key = os.environ.get(api_key_env, "") if api_key_env else ""
+    # 优先级 3：直接 api_key 字段
+    if not api_key:
+        api_key = primary.get("api_key", "")
 
     if not api_key or api_key.startswith("YOUR_"):
         # api_key 为空或仍是占位符，需要用户填写
@@ -66,13 +76,24 @@ def get_setup_status(config_path: str = "config.json") -> dict:
         except Exception:
             pass                           # 解析失败时使用空字典
 
-    # 检查 LLM API Key（从 llm.primary.api_key_env 环境变量或 api_key 字段读取）
+    # 检查 LLM API Key：优先级 api_keys > api_key_env > api_key
     llm_config = config.get("llm", {})       # 获取 llm 配置段
     primary = llm_config.get("primary", {})  # 获取主模型配置
-    api_key_env = primary.get("api_key_env", "")  # 环境变量名
-    api_key = os.environ.get(api_key_env, "") if api_key_env else ""  # 读取环境变量
+    api_key = ""
+    # 优先级 1：api_keys 列表（直接配置的 key）
+    api_keys = primary.get("api_keys", [])
+    if api_keys and isinstance(api_keys, list):
+        for k in api_keys:
+            if k:
+                api_key = k
+                break
+    # 优先级 2：api_key_env 环境变量
     if not api_key:
-        api_key = primary.get("api_key", "")  # 回退到直接配置的 api_key
+        api_key_env = primary.get("api_key_env", "")
+        api_key = os.environ.get(api_key_env, "") if api_key_env else ""
+    # 优先级 3：直接 api_key 字段
+    if not api_key:
+        api_key = primary.get("api_key", "")
 
     return {
         "config_exists": config_file.exists(),                      # 配置文件是否存在
